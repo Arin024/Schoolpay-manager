@@ -294,6 +294,7 @@ export interface FeeStructureDef {
   session_name?: string | null;
   term_id?: string | null;
   term_name?: string | null;
+  billing_cycle?: 'PER_TERM' | 'PER_SEMESTER' | 'PER_SESSION' | 'ONE_TIME';
   name: string;
   description?: string | null;
   status: 'ACTIVE' | 'INACTIVE';

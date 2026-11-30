@@ -13,6 +13,7 @@ import {
   FileText,
 } from 'lucide-react';
 import { InvoiceDef } from '../../types/index.js';
+import { ModalPortal } from '../common/ModalPortal.js';
 
 interface PrintableInvoiceModalProps {
   isOpen: boolean;
@@ -83,7 +84,8 @@ export const PrintableInvoiceModal: React.FC<PrintableInvoiceModalProps> = ({
   const schoolEmail = invoice.school_email || currentSchool?.email || 'bursary@school.edu.ng';
 
   return (
-    <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-4 print:p-0 print:bg-white print:fixed print:inset-0">
+    <ModalPortal onEscape={onClose}>
+      <div className="fixed inset-0 z-[9999] overflow-y-auto bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 print:p-0 print:bg-white print:fixed print:inset-0">
       <div className="bg-white rounded-3xl max-w-4xl w-full max-h-[92vh] flex flex-col shadow-2xl border border-slate-200 overflow-hidden print:max-h-none print:shadow-none print:border-none print:rounded-none">
         {/* Modal Controls (Hidden in Print) */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 bg-slate-50 print:hidden">
@@ -342,5 +344,6 @@ export const PrintableInvoiceModal: React.FC<PrintableInvoiceModalProps> = ({
         </div>
       </div>
     </div>
+    </ModalPortal>
   );
 };

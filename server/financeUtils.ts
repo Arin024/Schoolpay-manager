@@ -2,12 +2,31 @@
 // 1 NGN = 100 Kobo. NEVER use floating-point arithmetic or AI for money.
 
 export function toKobo(naira: number | string): number {
-  if (typeof naira === 'string') {
-    const cleaned = naira.replace(/[^0-9.-]+/g, '');
-    naira = parseFloat(cleaned) || 0;
+  if (naira === null || naira === undefined) return 0;
+  const raw = String(naira).trim().replace(/[₦,\s]/g, '');
+  if (!raw) return 0;
+  const cleaned = raw.replace(/[^0-9.-]+/g, '');
+  if (!cleaned || cleaned === '-' || cleaned === '.' || cleaned === '-.') return 0;
+
+  // Exact string-decimal parsing avoids float drift (e.g. 25000.04 * 100 = 2500003.9999999995)
+  const neg = cleaned.startsWith('-');
+  const unsigned = neg ? cleaned.slice(1) : cleaned;
+  const parts = unsigned.split('.');
+  const wholeStr = parts[0].replace(/[^0-9]/g, '') || '0';
+  const fracRaw = (parts[1] || '').replace(/[^0-9]/g, '');
+
+  const whole = parseInt(wholeStr, 10);
+  if (!Number.isFinite(whole)) return 0;
+
+  // Round to nearest kobo (2 decimal places) if 3+ decimal digits were supplied
+  const firstTwo = (fracRaw + '00').slice(0, 2);
+  let koboFrac = parseInt(firstTwo, 10) || 0;
+  if (fracRaw.length > 2 && parseInt(fracRaw[2], 10) >= 5) {
+    koboFrac += 1;
   }
-  if (isNaN(Number(naira))) return 0;
-  return Math.round(Number(naira) * 100);
+
+  const totalKobo = whole * 100 + koboFrac;
+  return neg ? -totalKobo : totalKobo;
 }
 
 export function toNaira(kobo: number): number {
@@ -21,6 +40,7 @@ export function formatNaira(kobo: number): string {
     style: 'currency',
     currency: 'NGN',
     minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
   }).format(naira);
 }
 

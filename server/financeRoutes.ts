@@ -25,12 +25,52 @@ import {
   getSchoolAcademicSettings,
 } from './accessControl.ts';
 import { wrapRouterAsync, sanitizeCsvCell, safeClientError } from './securityUtils.ts';
+import { issueOfficialReceipt } from './paymentRoutes.ts';
+import { generateInternalPaymentReference } from './paymentService.ts';
 
 export const financeRouter = express.Router();
 wrapRouterAsync(financeRouter);
 
 // Allowed financial management roles
-const FINANCIAL_ADMIN_ROLES = ['SCHOOL_OWNER', 'SCHOOL_ADMIN', 'BURSAR'];
+const FINANCIAL_ADMIN_ROLES = ['SUPER_ADMIN', 'SCHOOL_OWNER', 'SCHOOL_ADMIN', 'BURSAR'];
+
+const VALID_BILLING_CYCLES = ['PER_TERM', 'PER_SEMESTER', 'PER_SESSION', 'ONE_TIME'] as const;
+
+const DEFAULT_FEE_CATEGORIES: Array<{ name: string; description: string }> = [
+  { name: 'School Fees / Tuition', description: 'Core academic tuition charge per term, semester, or session' },
+  { name: 'PTA Fees', description: 'Parent-Teacher Association levy and welfare dues' },
+  { name: 'Hostel / Boarding Fees', description: 'Student accommodation, boarding, and hostel maintenance' },
+  { name: 'Examination Fees', description: 'Internal assessment, CBT, and external examination charges' },
+  { name: 'Development Levy', description: 'Infrastructure, facilities upgrade, and capital development fee' },
+  { name: 'Uniform & Books', description: 'School uniforms, sportswear, textbooks, and stationery pack' },
+  { name: 'Transport / School Bus', description: 'Optional student shuttle and bus route service' },
+  { name: 'Lab & ICT Practical', description: 'Science laboratory consumables and computer/ICT access' },
+  { name: 'Medical & Health Fee', description: 'Clinic, first aid, and student health insurance levy' },
+  { name: 'Sports & Extracurricular', description: 'Inter-house sports, clubs, and cultural activities' },
+  { name: 'Acceptance / Registration Fee', description: 'New intake registration, ID card, and onboarding fee' },
+];
+
+function resolveOrCreateCategoryId(schoolId: string, categoryId?: string | null, categoryName?: string | null): string | null {
+  if (categoryId && typeof categoryId === 'string' && categoryId.trim()) {
+    const found = db.prepare(`SELECT id FROM fee_categories WHERE id = ? AND school_id = ?`).get(categoryId.trim(), schoolId) as any;
+    if (found) return found.id;
+  }
+  if (categoryName && typeof categoryName === 'string' && categoryName.trim()) {
+    const cleanName = categoryName.trim().slice(0, 120);
+    const existing = db
+      .prepare(`SELECT id FROM fee_categories WHERE school_id = ? AND LOWER(name) = LOWER(?)`)
+      .get(schoolId, cleanName) as any;
+    if (existing) return existing.id;
+
+    const newId = `cat_${crypto.randomBytes(8).toString('hex')}`;
+    db.prepare(`
+      INSERT INTO fee_categories (id, school_id, name, description, status)
+      VALUES (?, ?, ?, ?, 'ACTIVE')
+    `).run(newId, schoolId, cleanName, 'Custom school payment category');
+    return newId;
+  }
+  return null;
+}
 
 async function checkFeeReadPolicy(req: AuthenticatedRequest, res: any): Promise<boolean> {
   const role = getEffectiveRoleName(req);
@@ -225,6 +265,57 @@ financeRouter.delete(
   }
 );
 
+// POST /api/v1/school/fee-categories/seed-defaults (1-click starter payment categories for a school)
+financeRouter.post(
+  '/fee-categories/seed-defaults',
+  requireAuth,
+  requireTenant,
+  requireRole(FINANCIAL_ADMIN_ROLES),
+  (req: AuthenticatedRequest, res) => {
+    const schoolId = req.targetSchoolId!;
+    const requestedNames: string[] | undefined = Array.isArray(req.body?.names) ? req.body.names : undefined;
+
+    const candidates = requestedNames && requestedNames.length > 0
+      ? DEFAULT_FEE_CATEGORIES.filter((c) => requestedNames.some((n) => String(n).toLowerCase() === c.name.toLowerCase()))
+      : DEFAULT_FEE_CATEGORIES;
+
+    const created: any[] = [];
+    for (const item of candidates) {
+      const exists = db
+        .prepare(`SELECT id FROM fee_categories WHERE school_id = ? AND LOWER(name) = LOWER(?)`)
+        .get(schoolId, item.name);
+      if (exists) continue;
+      const id = `cat_${crypto.randomBytes(8).toString('hex')}`;
+      db.prepare(`
+        INSERT INTO fee_categories (id, school_id, name, description, status)
+        VALUES (?, ?, ?, ?, 'ACTIVE')
+      `).run(id, schoolId, item.name, item.description);
+      created.push({ id, name: item.name, description: item.description, status: 'ACTIVE' });
+    }
+
+    logAudit({
+      actorId: req.user?.id,
+      actorEmail: req.user?.email,
+      schoolId,
+      action: 'SEED_DEFAULT_FEE_CATEGORIES',
+      entity: 'FEE_CATEGORY',
+      entityId: schoolId,
+      ipAddress: req.ip,
+      metadata: { createdCount: created.length },
+    });
+
+    const categories = db.prepare(`SELECT * FROM fee_categories WHERE school_id = ? ORDER BY name ASC`).all(schoolId);
+    return res.status(201).json({
+      success: true,
+      createdCount: created.length,
+      message: created.length > 0
+        ? `Added ${created.length} standard payment ${created.length === 1 ? 'category' : 'categories'}.`
+        : 'All standard payment categories are already set up.',
+      categories,
+    });
+  }
+);
+
 // ==============================================================================
 // 2. FEE STRUCTURES & TEMPLATES
 // ==============================================================================
@@ -307,7 +398,8 @@ financeRouter.post(
       class_id,
       academic_session_id,
       term_id,
-      items, // array of { fee_category_id, amount (in kobo or naira), compulsory, due_date, description }
+      billing_cycle = 'PER_TERM',
+      items, // array of { fee_category_id?, category_name?, amount (naira string/number) or amount_kobo, compulsory, due_date, description }
     } = req.body;
 
     if (!name || typeof name !== 'string' || !name.trim()) {
@@ -318,58 +410,97 @@ financeRouter.post(
       return res.status(400).json({ error: 'MISSING_ITEMS', message: 'At least one fee line item is required.' });
     }
 
+    const cycle = VALID_BILLING_CYCLES.includes(String(billing_cycle).toUpperCase() as any)
+      ? String(billing_cycle).toUpperCase()
+      : 'PER_TERM';
+
     // Verify class, session, term belong to this school if provided
     if (class_id) {
       const cls = db.prepare(`SELECT id FROM classes WHERE id = ? AND school_id = ?`).get(class_id, schoolId);
-      if (!cls) return res.status(400).json({ error: 'INVALID_CLASS', message: 'Selected class does not exist in your school.' });
+      if (!cls) return res.status(400).json({ error: 'INVALID_CLASS', message: 'Selected class/level does not exist in your school.' });
     }
     if (academic_session_id) {
       const ses = db.prepare(`SELECT id FROM academic_sessions WHERE id = ? AND school_id = ?`).get(academic_session_id, schoolId);
-      if (!ses) return res.status(400).json({ error: 'INVALID_SESSION', message: 'Selected session does not exist in your school.' });
+      if (!ses) return res.status(400).json({ error: 'INVALID_SESSION', message: 'Selected academic session does not exist in your school.' });
     }
     if (term_id) {
       const trm = db.prepare(`SELECT id FROM terms WHERE id = ? AND school_id = ?`).get(term_id, schoolId);
-      if (!trm) return res.status(400).json({ error: 'INVALID_TERM', message: 'Selected term does not exist in your school.' });
+      if (!trm) return res.status(400).json({ error: 'INVALID_TERM', message: 'Selected term/semester does not exist in your school.' });
+    }
+
+    // Validate & resolve each line item's category and exact integer kobo amount
+    const resolvedItems: Array<{
+      fee_category_id: string;
+      amount: number;
+      compulsory: number;
+      due_date: string | null;
+      description: string | null;
+    }> = [];
+
+    for (const it of items) {
+      const catId = resolveOrCreateCategoryId(schoolId, it.fee_category_id, it.category_name || it.description);
+      if (!catId) {
+        return res.status(400).json({
+          error: 'MISSING_CATEGORY',
+          message: 'Each fee line must select or name a valid payment category.',
+        });
+      }
+      const koboVal = it.amount_kobo !== undefined ? Math.round(Number(it.amount_kobo)) : toKobo(it.amount ?? 0);
+      if (!Number.isFinite(koboVal) || koboVal < 0) {
+        return res.status(400).json({ error: 'INVALID_AMOUNT', message: 'Fee amount cannot be negative.' });
+      }
+      resolvedItems.push({
+        fee_category_id: catId,
+        amount: koboVal,
+        compulsory: it.compulsory === false ? 0 : 1,
+        due_date: it.due_date || null,
+        description: it.description ? String(it.description).trim() : null,
+      });
     }
 
     const structureId = `fs_${crypto.randomBytes(8).toString('hex')}`;
 
-    db.prepare(`
-      INSERT INTO fee_structures (id, school_id, class_id, academic_session_id, term_id, name, description, status)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE')
-    `).run(
-      structureId,
-      schoolId,
-      class_id || null,
-      academic_session_id || null,
-      term_id || null,
-      name.trim(),
-      description || null
-    );
-
-    // Insert items with deterministic kobo conversion
+    db.exec('BEGIN TRANSACTION;');
     let totalKobo = 0;
-    const insertItemStmt = db.prepare(`
-      INSERT INTO fee_structure_items (id, school_id, fee_structure_id, fee_category_id, amount, compulsory, due_date, description)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    for (const it of items) {
-      const itemId = `fsi_${crypto.randomBytes(8).toString('hex')}`;
-      // Allow amount either in integer kobo or naira
-      const koboVal = it.amount_kobo !== undefined ? Math.round(Number(it.amount_kobo)) : toKobo(it.amount || 0);
-      const isCompulsory = it.compulsory === false ? 0 : 1;
-      insertItemStmt.run(
-        itemId,
-        schoolId,
+    try {
+      db.prepare(`
+        INSERT INTO fee_structures (id, school_id, class_id, academic_session_id, term_id, name, description, billing_cycle, status)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE')
+      `).run(
         structureId,
-        it.fee_category_id,
-        koboVal,
-        isCompulsory,
-        it.due_date || null,
-        it.description || null
+        schoolId,
+        class_id || null,
+        academic_session_id || null,
+        term_id || null,
+        name.trim(),
+        description ? String(description).trim() : null,
+        cycle
       );
-      totalKobo += koboVal;
+
+      const insertItemStmt = db.prepare(`
+        INSERT INTO fee_structure_items (id, school_id, fee_structure_id, fee_category_id, amount, compulsory, due_date, description)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+
+      for (const it of resolvedItems) {
+        const itemId = `fsi_${crypto.randomBytes(8).toString('hex')}`;
+        insertItemStmt.run(
+          itemId,
+          schoolId,
+          structureId,
+          it.fee_category_id,
+          it.amount,
+          it.compulsory,
+          it.due_date,
+          it.description
+        );
+        totalKobo += it.amount;
+      }
+
+      db.exec('COMMIT;');
+    } catch (err: any) {
+      try { db.exec('ROLLBACK;'); } catch {}
+      return res.status(500).json({ error: 'CREATE_STRUCTURE_FAILED', message: safeClientError(err) });
     }
 
     logAudit({
@@ -380,7 +511,7 @@ financeRouter.post(
       entity: 'FEE_STRUCTURE',
       entityId: structureId,
       ipAddress: req.ip,
-      metadata: { name: name.trim(), totalKobo, itemCount: items.length },
+      metadata: { name: name.trim(), billing_cycle: cycle, totalKobo, itemCount: resolvedItems.length },
     });
 
     const createdItems = db.prepare(`
@@ -390,13 +521,183 @@ financeRouter.post(
       WHERE fsi.fee_structure_id = ? AND fsi.school_id = ?
     `).all(structureId, schoolId);
 
-    const created = db.prepare(`SELECT * FROM fee_structures WHERE id = ? AND school_id = ?`).get(structureId, schoolId);
+    const created = db.prepare(`
+      SELECT fs.*, c.name as class_name, s.name as session_name, t.name as term_name
+      FROM fee_structures fs
+      LEFT JOIN classes c ON fs.class_id = c.id
+      LEFT JOIN academic_sessions s ON fs.academic_session_id = s.id
+      LEFT JOIN terms t ON fs.term_id = t.id
+      WHERE fs.id = ? AND fs.school_id = ?
+    `).get(structureId, schoolId) as any;
 
     return res.status(201).json({
       success: true,
       feeStructure: {
         ...created,
         items: createdItems,
+        total_amount: totalKobo,
+        total_naira: toNaira(totalKobo),
+      },
+    });
+  }
+);
+
+// PUT /api/v1/school/fee-structures/:id (Edit existing fee structure & replace its itemized fees)
+financeRouter.put(
+  '/fee-structures/:id',
+  requireAuth,
+  requireTenant,
+  requireRole(FINANCIAL_ADMIN_ROLES),
+  (req: AuthenticatedRequest, res) => {
+    const schoolId = req.targetSchoolId!;
+    const { id } = req.params;
+    const {
+      name,
+      description,
+      class_id,
+      academic_session_id,
+      term_id,
+      billing_cycle,
+      status,
+      items,
+    } = req.body;
+
+    const existing = db.prepare(`SELECT * FROM fee_structures WHERE id = ? AND school_id = ?`).get(id, schoolId) as any;
+    if (!existing) {
+      return res.status(404).json({ error: 'NOT_FOUND', message: 'Fee structure not found in your school.' });
+    }
+
+    if (name !== undefined && (!String(name).trim())) {
+      return res.status(400).json({ error: 'MISSING_NAME', message: 'Fee structure name cannot be empty.' });
+    }
+
+    if (class_id) {
+      const cls = db.prepare(`SELECT id FROM classes WHERE id = ? AND school_id = ?`).get(class_id, schoolId);
+      if (!cls) return res.status(400).json({ error: 'INVALID_CLASS', message: 'Selected class/level does not exist in your school.' });
+    }
+    if (academic_session_id) {
+      const ses = db.prepare(`SELECT id FROM academic_sessions WHERE id = ? AND school_id = ?`).get(academic_session_id, schoolId);
+      if (!ses) return res.status(400).json({ error: 'INVALID_SESSION', message: 'Selected academic session does not exist in your school.' });
+    }
+    if (term_id) {
+      const trm = db.prepare(`SELECT id FROM terms WHERE id = ? AND school_id = ?`).get(term_id, schoolId);
+      if (!trm) return res.status(400).json({ error: 'INVALID_TERM', message: 'Selected term/semester does not exist in your school.' });
+    }
+
+    const nextCycle = billing_cycle && VALID_BILLING_CYCLES.includes(String(billing_cycle).toUpperCase() as any)
+      ? String(billing_cycle).toUpperCase()
+      : existing.billing_cycle || 'PER_TERM';
+    const nextStatus = status === 'INACTIVE' || status === 'ACTIVE' ? status : existing.status || 'ACTIVE';
+
+    let resolvedItems: Array<{
+      fee_category_id: string;
+      amount: number;
+      compulsory: number;
+      due_date: string | null;
+      description: string | null;
+    }> | null = null;
+
+    if (Array.isArray(items)) {
+      if (items.length === 0) {
+        return res.status(400).json({ error: 'MISSING_ITEMS', message: 'Fee structure must have at least one fee item.' });
+      }
+      resolvedItems = [];
+      for (const it of items) {
+        const catId = resolveOrCreateCategoryId(schoolId, it.fee_category_id, it.category_name || it.description);
+        if (!catId) {
+          return res.status(400).json({ error: 'MISSING_CATEGORY', message: 'Each fee line must have a valid category.' });
+        }
+        const koboVal = it.amount_kobo !== undefined ? Math.round(Number(it.amount_kobo)) : toKobo(it.amount ?? 0);
+        if (!Number.isFinite(koboVal) || koboVal < 0) {
+          return res.status(400).json({ error: 'INVALID_AMOUNT', message: 'Fee amount cannot be negative.' });
+        }
+        resolvedItems.push({
+          fee_category_id: catId,
+          amount: koboVal,
+          compulsory: it.compulsory === false ? 0 : 1,
+          due_date: it.due_date || null,
+          description: it.description ? String(it.description).trim() : null,
+        });
+      }
+    }
+
+    db.exec('BEGIN TRANSACTION;');
+    try {
+      db.prepare(`
+        UPDATE fee_structures SET
+          name = ?,
+          description = ?,
+          class_id = ?,
+          academic_session_id = ?,
+          term_id = ?,
+          billing_cycle = ?,
+          status = ?,
+          updated_at = CURRENT_TIMESTAMP
+        WHERE id = ? AND school_id = ?
+      `).run(
+        name !== undefined ? String(name).trim() : existing.name,
+        description !== undefined ? (description ? String(description).trim() : null) : existing.description,
+        class_id !== undefined ? (class_id || null) : existing.class_id,
+        academic_session_id !== undefined ? (academic_session_id || null) : existing.academic_session_id,
+        term_id !== undefined ? (term_id || null) : existing.term_id,
+        nextCycle,
+        nextStatus,
+        id,
+        schoolId
+      );
+
+      if (resolvedItems) {
+        db.prepare(`DELETE FROM fee_structure_items WHERE fee_structure_id = ? AND school_id = ?`).run(id, schoolId);
+        const insertItemStmt = db.prepare(`
+          INSERT INTO fee_structure_items (id, school_id, fee_structure_id, fee_category_id, amount, compulsory, due_date, description)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        for (const it of resolvedItems) {
+          const itemId = `fsi_${crypto.randomBytes(8).toString('hex')}`;
+          insertItemStmt.run(itemId, schoolId, id, it.fee_category_id, it.amount, it.compulsory, it.due_date, it.description);
+        }
+      }
+
+      db.exec('COMMIT;');
+    } catch (err: any) {
+      try { db.exec('ROLLBACK;'); } catch {}
+      return res.status(500).json({ error: 'UPDATE_STRUCTURE_FAILED', message: safeClientError(err) });
+    }
+
+    const updatedItems = db.prepare(`
+      SELECT fsi.*, fc.name as category_name
+      FROM fee_structure_items fsi
+      LEFT JOIN fee_categories fc ON fsi.fee_category_id = fc.id
+      WHERE fsi.fee_structure_id = ? AND fsi.school_id = ?
+      ORDER BY fsi.compulsory DESC, fc.name ASC
+    `).all(id, schoolId) as any[];
+    const totalKobo = updatedItems.reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
+
+    const updated = db.prepare(`
+      SELECT fs.*, c.name as class_name, s.name as session_name, t.name as term_name
+      FROM fee_structures fs
+      LEFT JOIN classes c ON fs.class_id = c.id
+      LEFT JOIN academic_sessions s ON fs.academic_session_id = s.id
+      LEFT JOIN terms t ON fs.term_id = t.id
+      WHERE fs.id = ? AND fs.school_id = ?
+    `).get(id, schoolId) as any;
+
+    logAudit({
+      actorId: req.user?.id,
+      actorEmail: req.user?.email,
+      schoolId,
+      action: 'UPDATE_FEE_STRUCTURE',
+      entity: 'FEE_STRUCTURE',
+      entityId: id,
+      ipAddress: req.ip,
+      metadata: { name: updated.name, billing_cycle: nextCycle, totalKobo, itemCount: updatedItems.length },
+    });
+
+    return res.json({
+      success: true,
+      feeStructure: {
+        ...updated,
+        items: updatedItems,
         total_amount: totalKobo,
         total_naira: toNaira(totalKobo),
       },
@@ -839,10 +1140,11 @@ financeRouter.post(
       const qty = Math.max(1, Math.round(Number(it.quantity) || 1));
       const unitKobo = it.amount_kobo !== undefined ? Math.round(Number(it.amount_kobo)) : (it.unit_amount_kobo !== undefined ? Math.round(Number(it.unit_amount_kobo)) : toKobo(it.unit_amount !== undefined ? it.unit_amount : (it.amount || 0)));
       const totalKobo = unitKobo * qty;
+      const resolvedCatId = resolveOrCreateCategoryId(schoolId, it.fee_category_id, it.category_name);
       return {
         id: `ii_${crypto.randomBytes(8).toString('hex')}`,
-        fee_category_id: it.fee_category_id || null,
-        description: (it.description || 'Fee Item').trim(),
+        fee_category_id: resolvedCatId,
+        description: (it.description || it.category_name || 'Fee Item').trim(),
         quantity: qty,
         unit_amount: unitKobo,
         total_amount: totalKobo,
@@ -884,7 +1186,12 @@ financeRouter.post(
 
     // Generate unique school-scoped invoice number
     const countRow = db.prepare(`SELECT COUNT(*) as c FROM invoices WHERE school_id = ?`).get(schoolId) as { c: number };
-    const invoiceNumber = generateInvoiceNumber(student.admission_number || 'INV', countRow.c + 1);
+    let seq = countRow.c + 1;
+    let invoiceNumber = generateInvoiceNumber(student.admission_number || 'INV', seq);
+    while (db.prepare(`SELECT id FROM invoices WHERE school_id = ? AND invoice_number = ?`).get(schoolId, invoiceNumber)) {
+      seq++;
+      invoiceNumber = generateInvoiceNumber(student.admission_number || 'INV', seq);
+    }
     const invoiceId = `inv_${crypto.randomBytes(8).toString('hex')}`;
 
     db.prepare(`
@@ -958,7 +1265,7 @@ financeRouter.post(
   }
 );
 
-// POST /api/v1/school/invoices/generate-bulk (Generate invoices from fee structure for all students in class)
+// POST /api/v1/school/invoices/generate-bulk (Generate invoices from fee structure for a class/level or ALL students)
 financeRouter.post(
   '/invoices/generate-bulk',
   requireAuth,
@@ -974,13 +1281,14 @@ financeRouter.post(
       due_date,
       issue_date = new Date().toISOString().slice(0, 10),
       notes,
+      skip_existing = true,
     } = req.body;
 
     if (!fee_structure_id) {
       return res.status(400).json({ error: 'MISSING_STRUCTURE', message: 'Fee structure ID is required.' });
     }
     if (!class_id) {
-      return res.status(400).json({ error: 'MISSING_CLASS', message: 'Target class ID is required.' });
+      return res.status(400).json({ error: 'MISSING_CLASS', message: 'Target class/level (or ALL) is required.' });
     }
     if (!due_date) {
       return res.status(400).json({ error: 'MISSING_DUE_DATE', message: 'Due date is required.' });
@@ -1003,18 +1311,28 @@ financeRouter.post(
       return res.status(400).json({ error: 'NO_ITEMS', message: 'Fee structure has no line items.' });
     }
 
-    // Find all active, non-deleted students in class (strictly excludes GRADUATED / ALUMNI / WITHDRAWN)
-    const students = db.prepare(`
-      SELECT * FROM students
-      WHERE school_id = ? AND class_id = ?
-        AND UPPER(COALESCE(student_status, 'ACTIVE')) = 'ACTIVE'
-        AND (is_deleted = 0 OR is_deleted IS NULL)
-    `).all(schoolId, class_id) as any[];
+    // Find all active, non-deleted students in selected class OR entire school (ALL)
+    const isAllClasses = String(class_id).toUpperCase() === 'ALL';
+    const students = isAllClasses
+      ? (db.prepare(`
+          SELECT * FROM students
+          WHERE school_id = ?
+            AND UPPER(COALESCE(student_status, 'ACTIVE')) = 'ACTIVE'
+            AND (is_deleted = 0 OR is_deleted IS NULL)
+        `).all(schoolId) as any[])
+      : (db.prepare(`
+          SELECT * FROM students
+          WHERE school_id = ? AND class_id = ?
+            AND UPPER(COALESCE(student_status, 'ACTIVE')) = 'ACTIVE'
+            AND (is_deleted = 0 OR is_deleted IS NULL)
+        `).all(schoolId, class_id) as any[]);
 
     if (students.length === 0) {
-      return res.status(400).json({ error: 'NO_STUDENTS', message: 'No active students found in the selected class.' });
+      return res.status(400).json({ error: 'NO_STUDENTS', message: 'No active students found for the selected target.' });
     }
 
+    const targetSessionId = academic_session_id || fs.academic_session_id || null;
+    const targetTermId = term_id || fs.term_id || null;
     const subtotalKobo = fsItems.reduce((acc, it) => acc + (Number(it.amount) || 0), 0);
     const totalKobo = subtotalKobo;
 
@@ -1022,11 +1340,13 @@ financeRouter.post(
     let currentSeq = countRow.c;
 
     const generatedInvoices: any[] = [];
+    let skippedCount = 0;
+
     const insertInvStmt = db.prepare(`
       INSERT INTO invoices (
-        id, school_id, student_id, invoice_number, academic_session_id, term_id, class_id,
+        id, school_id, student_id, invoice_number, fee_structure_id, academic_session_id, term_id, class_id,
         issue_date, due_date, subtotal, discount, total, amount_paid, balance, status, notes
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     const insertItemStmt = db.prepare(`
@@ -1035,8 +1355,27 @@ financeRouter.post(
     `);
 
     for (const student of students) {
+      if (skip_existing) {
+        const dup = db.prepare(`
+          SELECT id FROM invoices
+          WHERE school_id = ? AND student_id = ? AND fee_structure_id = ? AND status != 'CANCELLED'
+            AND COALESCE(academic_session_id, '') = COALESCE(?, '')
+            AND COALESCE(term_id, '') = COALESCE(?, '')
+          LIMIT 1
+        `).get(schoolId, student.id, fee_structure_id, targetSessionId, targetTermId);
+        if (dup) {
+          skippedCount += 1;
+          continue;
+        }
+      }
+
       currentSeq += 1;
-      const invNum = generateInvoiceNumber(student.admission_number || 'INV', currentSeq);
+      let invNum = generateInvoiceNumber(student.admission_number || 'INV', currentSeq);
+      while (db.prepare(`SELECT id FROM invoices WHERE school_id = ? AND invoice_number = ?`).get(schoolId, invNum)) {
+        currentSeq += 1;
+        invNum = generateInvoiceNumber(student.admission_number || 'INV', currentSeq);
+      }
+
       const invId = `inv_${crypto.randomBytes(8).toString('hex')}`;
       const status = determineInvoiceStatus(totalKobo, 0, due_date, 'ISSUED');
 
@@ -1045,9 +1384,10 @@ financeRouter.post(
         schoolId,
         student.id,
         invNum,
-        academic_session_id || fs.academic_session_id || null,
-        term_id || fs.term_id || null,
-        class_id,
+        fee_structure_id,
+        targetSessionId,
+        targetTermId,
+        isAllClasses ? (student.class_id || null) : class_id,
         issue_date,
         due_date,
         subtotalKobo,
@@ -1084,13 +1424,16 @@ financeRouter.post(
       entity: 'INVOICE',
       entityId: fee_structure_id,
       ipAddress: req.ip,
-      metadata: { classId: class_id, count: generatedInvoices.length, subtotalKobo },
+      metadata: { classId: class_id, count: generatedInvoices.length, skippedCount, subtotalKobo },
     });
 
     return res.status(201).json({
       success: true,
-      message: `Successfully generated ${generatedInvoices.length} invoices.`,
+      message: skippedCount > 0
+        ? `Generated ${generatedInvoices.length} invoice(s); skipped ${skippedCount} student(s) already billed for this structure.`
+        : `Successfully generated ${generatedInvoices.length} invoice(s).`,
       count: generatedInvoices.length,
+      skippedCount,
       invoices: generatedInvoices,
     });
   }
@@ -1105,105 +1448,764 @@ financeRouter.post(
   requireRole(FINANCIAL_ADMIN_ROLES),
   (req: AuthenticatedRequest, res) => {
     try {
+      const schoolId = req.targetSchoolId!;
+      const {
+        fee_structure_id,
+        student_ids = [],
+        academic_session_id,
+        term_id,
+        due_date,
+        issue_date = new Date().toISOString().slice(0, 10),
+        notes,
+      } = req.body;
+
+      if (!fee_structure_id) {
+        return res.status(400).json({ error: 'MISSING_STRUCTURE', message: 'Fee structure ID is required.' });
+      }
+      if (!Array.isArray(student_ids) || student_ids.length === 0) {
+        return res.status(400).json({ error: 'MISSING_STUDENTS', message: 'student_ids array is required.' });
+      }
+
+      const fs = db.prepare('SELECT * FROM fee_structures WHERE id = ? AND school_id = ?').get(fee_structure_id, schoolId) as any;
+      if (!fs) {
+        return res.status(404).json({ error: 'NOT_FOUND', message: 'Fee structure not found.' });
+      }
+
+      const fsItems = db.prepare(`
+        SELECT fsi.*, fc.name as category_name
+        FROM fee_structure_items fsi
+        LEFT JOIN fee_categories fc ON fsi.fee_category_id = fc.id
+        WHERE fsi.fee_structure_id = ? AND fsi.school_id = ?
+      `).all(fee_structure_id, schoolId) as any[];
+      const subtotalKobo = fsItems.reduce((acc, it) => acc + (Number(it.amount) || 0), 0);
+
+      const countRow = db.prepare('SELECT COUNT(*) as c FROM invoices WHERE school_id = ?').get(schoolId) as { c: number };
+      let currentSeq = countRow.c;
+
+      const generatedInvoices: any[] = [];
+
+      for (const studentId of student_ids) {
+        const student = db.prepare('SELECT * FROM students WHERE id = ? AND school_id = ?').get(studentId, schoolId) as any;
+        if (!student) continue;
+
+        currentSeq++;
+        const invId = 'inv_' + crypto.randomUUID().slice(0, 12);
+        let invNum = generateInvoiceNumber(student.admission_number || 'INV', currentSeq);
+        while (db.prepare(`SELECT id FROM invoices WHERE school_id = ? AND invoice_number = ?`).get(schoolId, invNum)) {
+          currentSeq++;
+          invNum = generateInvoiceNumber(student.admission_number || 'INV', currentSeq);
+        }
+
+        db.prepare(`
+          INSERT INTO invoices (
+            id, school_id, student_id, class_id, fee_structure_id,
+            academic_session_id, term_id, invoice_number, issue_date, due_date,
+            subtotal, discount, total, amount_paid, balance, status, notes
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, 'ISSUED', ?)
+        `).run(
+          invId,
+          schoolId,
+          student.id,
+          student.class_id || fs.class_id || null,
+          fee_structure_id,
+          academic_session_id || fs.academic_session_id || null,
+          term_id || fs.term_id || null,
+          invNum,
+          issue_date,
+          due_date || new Date().toISOString().slice(0, 10),
+          subtotalKobo,
+          subtotalKobo,
+          subtotalKobo,
+          notes || fs.name
+        );
+
+        for (const it of fsItems) {
+          const itemId = 'ii_' + crypto.randomUUID().slice(0, 12);
+          db.prepare(`
+            INSERT INTO invoice_items (
+              id, school_id, invoice_id, fee_category_id, description, quantity, unit_amount, total_amount
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            itemId,
+            schoolId,
+            invId,
+            it.fee_category_id || null,
+            it.description || it.category_name || 'Fee Item',
+            1,
+            it.amount,
+            it.amount
+          );
+        }
+
+        generatedInvoices.push({
+          id: invId,
+          invoiceId: invId,
+          invoice_number: invNum,
+          student_id: student.id,
+          student_name: student.full_name,
+          total: subtotalKobo,
+          balance: subtotalKobo,
+          status: 'ISSUED',
+        });
+      }
+
+      return res.status(201).json({
+        success: true,
+        message: `Successfully generated ${generatedInvoices.length} invoices.`,
+        count: generatedInvoices.length,
+        invoices: generatedInvoices,
+      });
+    } catch (err: any) {
+      console.error('[GENERATE_ERROR_LOG]:', err);
+      return res.status(500).json({ error: 'GENERATE_FAILED', message: safeClientError(err) });
+    }
+  }
+);
+
+// PUT /api/v1/school/invoices/:id (Edit / adjust student invoice line items, amounts, due date, notes)
+financeRouter.put(
+  '/invoices/:id',
+  requireAuth,
+  requireTenant,
+  requireRole(FINANCIAL_ADMIN_ROLES),
+  (req: AuthenticatedRequest, res) => {
     const schoolId = req.targetSchoolId!;
+    const { id: invoiceId } = req.params;
     const {
-      fee_structure_id,
-      student_ids = [],
+      items,
+      due_date,
       academic_session_id,
       term_id,
-      due_date,
-      issue_date = new Date().toISOString().slice(0, 10),
       notes,
     } = req.body;
 
-    if (!fee_structure_id) {
-      return res.status(400).json({ error: 'MISSING_STRUCTURE', message: 'Fee structure ID is required.' });
+    const invoice = db.prepare(`SELECT * FROM invoices WHERE id = ? AND school_id = ?`).get(invoiceId, schoolId) as any;
+    if (!invoice) {
+      return res.status(404).json({ error: 'NOT_FOUND', message: 'Invoice not found in your school.' });
     }
-    if (!Array.isArray(student_ids) || student_ids.length === 0) {
-      return res.status(400).json({ error: 'MISSING_STUDENTS', message: 'student_ids array is required.' });
-    }
-
-    const fs = db.prepare('SELECT * FROM fee_structures WHERE id = ? AND school_id = ?').get(fee_structure_id, schoolId) as any;
-    if (!fs) {
-      return res.status(404).json({ error: 'NOT_FOUND', message: 'Fee structure not found.' });
+    if (invoice.status === 'CANCELLED') {
+      return res.status(400).json({ error: 'INVOICE_CANCELLED', message: 'Cannot edit a cancelled invoice.' });
     }
 
-    const fsItems = db.prepare('SELECT * FROM fee_structure_items WHERE fee_structure_id = ? AND school_id = ?').all(fee_structure_id, schoolId) as any[];
-    const subtotalKobo = fsItems.reduce((acc, it) => acc + (Number(it.amount) || 0), 0);
+    let nextSubtotalKobo = Number(invoice.subtotal) || 0;
+    let newCalculatedItems: any[] | null = null;
 
-    const countRow = db.prepare('SELECT COUNT(*) as c FROM invoices WHERE school_id = ?').get(schoolId) as { c: number };
-    let currentSeq = countRow.c;
-
-    const generatedInvoices: any[] = [];
-
-    for (const studentId of student_ids) {
-      const student = db.prepare('SELECT * FROM students WHERE id = ? AND school_id = ?').get(studentId, schoolId) as any;
-      if (!student) continue;
-
-      currentSeq++;
-      const invId = 'inv_' + crypto.randomUUID().slice(0, 12);
-      const invNum = generateInvoiceNumber(student.admission_number || 'INV', currentSeq);
-
-      db.prepare(`
-        INSERT INTO invoices (
-          id, school_id, student_id, class_id, fee_structure_id,
-          academic_session_id, term_id, invoice_number, issue_date, due_date,
-          subtotal, discount_amount, total, amount_paid, balance, status, notes
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, 'ISSUED', ?)
-      `).run(
-        invId,
-        schoolId,
-        student.id,
-        student.class_id || fs.class_id || null,
-        fee_structure_id,
-        academic_session_id || fs.academic_session_id || null,
-        term_id || fs.term_id || null,
-        invNum,
-        issue_date,
-        due_date || new Date().toISOString().slice(0, 10),
-        subtotalKobo,
-        subtotalKobo,
-        subtotalKobo,
-        notes || fs.name
-      );
-
-      for (const it of fsItems) {
-        const itemId = 'ii_' + crypto.randomUUID().slice(0, 12);
-        db.prepare(`
-          INSERT INTO invoice_items (
-            id, school_id, invoice_id, fee_category_id, description, quantity, unit_amount, total_amount
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          itemId,
-          schoolId,
-          invId,
-          it.fee_category_id || null,
-          it.description || 'Fee Item',
-          1,
-          it.amount,
-          it.amount
-        );
+    if (Array.isArray(items)) {
+      if (items.length === 0) {
+        return res.status(400).json({ error: 'MISSING_ITEMS', message: 'Invoice must contain at least one fee line item.' });
       }
+      newCalculatedItems = [];
+      for (const it of items) {
+        const qty = Math.max(1, Math.round(Number(it.quantity) || 1));
+        const unitKobo = it.unit_amount_kobo !== undefined
+          ? Math.round(Number(it.unit_amount_kobo))
+          : it.amount_kobo !== undefined
+            ? Math.round(Number(it.amount_kobo))
+            : toKobo(it.unit_amount !== undefined ? it.unit_amount : (it.amount ?? 0));
+        if (!Number.isFinite(unitKobo) || unitKobo < 0) {
+          return res.status(400).json({ error: 'INVALID_AMOUNT', message: 'Fee line amount cannot be negative.' });
+        }
+        const catId = resolveOrCreateCategoryId(schoolId, it.fee_category_id, it.category_name);
+        newCalculatedItems.push({
+          id: `ii_${crypto.randomBytes(8).toString('hex')}`,
+          fee_category_id: catId,
+          description: (it.description || it.category_name || 'Fee Item').trim(),
+          quantity: qty,
+          unit_amount: unitKobo,
+          total_amount: unitKobo * qty,
+        });
+      }
+      nextSubtotalKobo = newCalculatedItems.reduce((sum, it) => sum + it.total_amount, 0);
+    }
 
-      generatedInvoices.push({
-        id: invId,
-        invoiceId: invId,
-        invoice_number: invNum,
-        student_id: student.id,
-        student_name: student.full_name,
-        total: subtotalKobo,
-        balance: subtotalKobo,
-        status: 'ISSUED',
+    const currentDiscountKobo = Math.min(nextSubtotalKobo, Number(invoice.discount) || 0);
+    const nextTotalKobo = Math.max(0, nextSubtotalKobo - currentDiscountKobo);
+    const currentPaidKobo = Number(invoice.amount_paid) || 0;
+
+    if (nextTotalKobo < currentPaidKobo) {
+      return res.status(400).json({
+        error: 'TOTAL_BELOW_PAID',
+        message: `Adjusted total (₦${toNaira(nextTotalKobo).toLocaleString(undefined, { minimumFractionDigits: 2 })}) cannot be less than the amount already paid (₦${toNaira(currentPaidKobo).toLocaleString(undefined, { minimumFractionDigits: 2 })}).`,
       });
     }
 
+    const nextBalanceKobo = Math.max(0, nextTotalKobo - currentPaidKobo);
+    const nextDueDate = due_date || invoice.due_date;
+    const nextStatus = determineInvoiceStatus(nextTotalKobo, currentPaidKobo, nextDueDate, 'ISSUED');
+
+    db.exec('BEGIN TRANSACTION;');
+    try {
+      if (newCalculatedItems) {
+        db.prepare(`DELETE FROM invoice_items WHERE invoice_id = ? AND school_id = ?`).run(invoiceId, schoolId);
+        const insStmt = db.prepare(`
+          INSERT INTO invoice_items (id, school_id, invoice_id, fee_category_id, description, quantity, unit_amount, total_amount)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        for (const it of newCalculatedItems) {
+          insStmt.run(it.id, schoolId, invoiceId, it.fee_category_id, it.description, it.quantity, it.unit_amount, it.total_amount);
+        }
+      }
+
+      db.prepare(`
+        UPDATE invoices SET
+          subtotal = ?,
+          discount = ?,
+          total = ?,
+          balance = ?,
+          status = ?,
+          due_date = ?,
+          academic_session_id = ?,
+          term_id = ?,
+          notes = ?,
+          updated_at = CURRENT_TIMESTAMP
+        WHERE id = ? AND school_id = ?
+      `).run(
+        nextSubtotalKobo,
+        currentDiscountKobo,
+        nextTotalKobo,
+        nextBalanceKobo,
+        nextStatus,
+        nextDueDate,
+        academic_session_id !== undefined ? (academic_session_id || null) : invoice.academic_session_id,
+        term_id !== undefined ? (term_id || null) : invoice.term_id,
+        notes !== undefined ? (notes || null) : invoice.notes,
+        invoiceId,
+        schoolId
+      );
+
+      db.exec('COMMIT;');
+    } catch (err: any) {
+      try { db.exec('ROLLBACK;'); } catch {}
+      return res.status(500).json({ error: 'INVOICE_UPDATE_FAILED', message: safeClientError(err) });
+    }
+
+    logAudit({
+      actorId: req.user?.id,
+      actorEmail: req.user?.email,
+      schoolId,
+      action: 'ADJUST_INVOICE_FEES',
+      entity: 'INVOICE',
+      entityId: invoiceId,
+      ipAddress: req.ip,
+      metadata: {
+        previousTotalKobo: invoice.total,
+        nextTotalKobo,
+        nextBalanceKobo,
+        nextStatus,
+      },
+    });
+
+    const updated = db.prepare(`SELECT * FROM invoices WHERE id = ? AND school_id = ?`).get(invoiceId, schoolId) as any;
+    const updatedItems = db.prepare(`
+      SELECT ii.*, fc.name as category_name
+      FROM invoice_items ii
+      LEFT JOIN fee_categories fc ON ii.fee_category_id = fc.id
+      WHERE ii.invoice_id = ? AND ii.school_id = ?
+      ORDER BY ii.created_at ASC
+    `).all(invoiceId, schoolId);
+
+    return res.json({
+      success: true,
+      message: 'Student fee invoice adjusted successfully.',
+      invoice: {
+        ...updated,
+        subtotal_naira: toNaira(updated.subtotal),
+        discount_naira: toNaira(updated.discount),
+        total_naira: toNaira(updated.total),
+        amount_paid_naira: toNaira(updated.amount_paid),
+        balance_naira: toNaira(updated.balance),
+        items: updatedItems,
+      },
+    });
+  }
+);
+
+// POST /api/v1/school/invoices/bulk-adjust (Add a fee levy OR discount across a class/level or selected invoices)
+financeRouter.post(
+  '/invoices/bulk-adjust',
+  requireAuth,
+  requireTenant,
+  requireRole(FINANCIAL_ADMIN_ROLES),
+  (req: AuthenticatedRequest, res) => {
+    const schoolId = req.targetSchoolId!;
+    const {
+      action_type = 'ADD_FEE_ITEM', // 'ADD_FEE_ITEM' | 'APPLY_DISCOUNT'
+      class_id,
+      academic_session_id,
+      term_id,
+      invoice_ids,
+      fee_category_id,
+      category_name,
+      description,
+      amount,
+      percentage,
+      discount_type = 'FIXED',
+      reason,
+    } = req.body;
+
+    // Locate target non-cancelled invoices
+    let sql = `SELECT * FROM invoices WHERE school_id = ? AND status != 'CANCELLED'`;
+    const params: any[] = [schoolId];
+
+    if (Array.isArray(invoice_ids) && invoice_ids.length > 0) {
+      sql += ` AND id IN (${invoice_ids.map(() => '?').join(', ')})`;
+      params.push(...invoice_ids);
+    } else {
+      if (class_id && String(class_id).toUpperCase() !== 'ALL') {
+        sql += ` AND class_id = ?`;
+        params.push(class_id);
+      }
+      if (academic_session_id) {
+        sql += ` AND academic_session_id = ?`;
+        params.push(academic_session_id);
+      }
+      if (term_id) {
+        sql += ` AND term_id = ?`;
+        params.push(term_id);
+      }
+    }
+
+    const targets = db.prepare(sql).all(...params) as any[];
+    if (targets.length === 0) {
+      return res.status(400).json({ error: 'NO_MATCHING_INVOICES', message: 'No matching active invoices found for bulk adjustment.' });
+    }
+
+    let updatedCount = 0;
+    let skippedCount = 0;
+
+    if (action_type === 'ADD_FEE_ITEM') {
+      const addKobo = toKobo(amount ?? 0);
+      if (addKobo <= 0) {
+        return res.status(400).json({ error: 'INVALID_AMOUNT', message: 'Fee amount to add must be greater than zero.' });
+      }
+      const catId = resolveOrCreateCategoryId(schoolId, fee_category_id, category_name);
+      const itemDesc = (description || category_name || 'Additional Fee Adjustment').trim();
+
+      db.exec('BEGIN TRANSACTION;');
+      try {
+        const insItem = db.prepare(`
+          INSERT INTO invoice_items (id, school_id, invoice_id, fee_category_id, description, quantity, unit_amount, total_amount)
+          VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+        `);
+        const updInv = db.prepare(`
+          UPDATE invoices SET subtotal = ?, total = ?, balance = ?, status = ?, updated_at = CURRENT_TIMESTAMP
+          WHERE id = ? AND school_id = ?
+        `);
+
+        for (const inv of targets) {
+          const nextSubtotal = (Number(inv.subtotal) || 0) + addKobo;
+          const nextTotal = Math.max(0, nextSubtotal - (Number(inv.discount) || 0));
+          const nextBalance = Math.max(0, nextTotal - (Number(inv.amount_paid) || 0));
+          const nextStatus = determineInvoiceStatus(nextTotal, Number(inv.amount_paid) || 0, inv.due_date, 'ISSUED');
+
+          insItem.run(`ii_${crypto.randomBytes(8).toString('hex')}`, schoolId, inv.id, catId, itemDesc, addKobo, addKobo);
+          updInv.run(nextSubtotal, nextTotal, nextBalance, nextStatus, inv.id, schoolId);
+          updatedCount += 1;
+        }
+        db.exec('COMMIT;');
+      } catch (err: any) {
+        try { db.exec('ROLLBACK;'); } catch {}
+        return res.status(500).json({ error: 'BULK_ADJUST_FAILED', message: safeClientError(err) });
+      }
+    } else if (action_type === 'APPLY_DISCOUNT') {
+      if (!reason || !String(reason).trim()) {
+        return res.status(400).json({ error: 'MISSING_REASON', message: 'Audit reason is required for bulk discounts.' });
+      }
+      const dtype = ['FIXED', 'PERCENTAGE', 'SCHOLARSHIP', 'WAIVER'].includes(discount_type) ? discount_type : 'FIXED';
+      db.exec('BEGIN TRANSACTION;');
+      try {
+        const insDisc = db.prepare(`
+          INSERT INTO invoice_discounts (id, school_id, invoice_id, type, amount, percentage, reason, authorized_by)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        const updInv = db.prepare(`
+          UPDATE invoices SET discount = ?, total = ?, balance = ?, status = ?, updated_at = CURRENT_TIMESTAMP
+          WHERE id = ? AND school_id = ?
+        `);
+
+        for (const inv of targets) {
+          if (inv.status === 'PAID' || Number(inv.balance) <= 0) {
+            skippedCount += 1;
+            continue;
+          }
+          const subtotal = Number(inv.subtotal) || 0;
+          const curDisc = Number(inv.discount) || 0;
+          let discKobo = dtype === 'PERCENTAGE'
+            ? Math.round((subtotal * Math.min(100, Math.max(0, Number(percentage) || 0))) / 100)
+            : toKobo(amount ?? 0);
+          // Clamp discount so total never falls below amount_paid
+          const maxAllowedExtra = Math.max(0, (Number(inv.total) || 0) - (Number(inv.amount_paid) || 0));
+          discKobo = Math.min(discKobo, maxAllowedExtra);
+          if (discKobo <= 0) {
+            skippedCount += 1;
+            continue;
+          }
+          const nextDisc = curDisc + discKobo;
+          const nextTotal = Math.max(0, subtotal - nextDisc);
+          const nextBalance = Math.max(0, nextTotal - (Number(inv.amount_paid) || 0));
+          const nextStatus = determineInvoiceStatus(nextTotal, Number(inv.amount_paid) || 0, inv.due_date, inv.status);
+
+          insDisc.run(`disc_${crypto.randomBytes(8).toString('hex')}`, schoolId, inv.id, dtype, discKobo, dtype === 'PERCENTAGE' ? Number(percentage) : null, String(reason).trim(), req.user?.id || null);
+          updInv.run(nextDisc, nextTotal, nextBalance, nextStatus, inv.id, schoolId);
+          updatedCount += 1;
+        }
+        db.exec('COMMIT;');
+      } catch (err: any) {
+        try { db.exec('ROLLBACK;'); } catch {}
+        return res.status(500).json({ error: 'BULK_ADJUST_FAILED', message: safeClientError(err) });
+      }
+    } else {
+      return res.status(400).json({ error: 'INVALID_ACTION', message: 'action_type must be ADD_FEE_ITEM or APPLY_DISCOUNT.' });
+    }
+
+    logAudit({
+      actorId: req.user?.id,
+      actorEmail: req.user?.email,
+      schoolId,
+      action: 'BULK_ADJUST_INVOICES',
+      entity: 'INVOICE',
+      entityId: class_id || 'SELECTED',
+      ipAddress: req.ip,
+      metadata: { action_type, updatedCount, skippedCount },
+    });
+
+    return res.json({
+      success: true,
+      updatedCount,
+      skippedCount,
+      message: `Updated ${updatedCount} student invoice(s)${skippedCount > 0 ? ` (${skippedCount} skipped)` : ''}.`,
+    });
+  }
+);
+
+// POST /api/v1/school/payments/bulk-import (Copy & Paste / CSV Bulk Import Already-Paid School Fees)
+financeRouter.post(
+  '/payments/bulk-import',
+  requireAuth,
+  requireTenant,
+  requireRole(FINANCIAL_ADMIN_ROLES),
+  (req: AuthenticatedRequest, res) => {
+    const schoolId = req.targetSchoolId!;
+    const {
+      rows,
+      academic_session_id,
+      term_id,
+      default_fee_category_id,
+      default_category_id,
+      default_category_name = 'School Fees / Tuition',
+      default_payment_method = 'BANK_TRANSFER',
+      default_payment_date = new Date().toISOString().slice(0, 10),
+      mode = 'AUTO_APPLY_OR_CREATE', // 'AUTO_APPLY_OR_CREATE' | 'CREATE_NEW_PAID_INVOICE'
+      notes,
+    } = req.body;
+
+    const resolvedDefaultCategoryId = default_fee_category_id || default_category_id || null;
+
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return res.status(400).json({ error: 'NO_ROWS', message: 'Please provide at least one student payment row to import.' });
+    }
+    if (rows.length > 500) {
+      return res.status(400).json({ error: 'TOO_MANY_ROWS', message: 'Maximum 500 payment rows per import batch.' });
+    }
+
+    const validMethods = ['BANK_TRANSFER', 'POS', 'CASH', 'ONLINE', 'CHEQUE', 'OTHER'];
+    const fallbackMethod = validMethods.includes(String(default_payment_method).toUpperCase())
+      ? String(default_payment_method).toUpperCase()
+      : 'BANK_TRANSFER';
+
+    const schoolRow = db.prepare(`SELECT slug FROM schools WHERE id = ?`).get(schoolId) as { slug: string } | undefined;
+    const slug = schoolRow?.slug || 'SCH';
+
+    let invSeq = ((db.prepare(`SELECT COUNT(*) as c FROM invoices WHERE school_id = ?`).get(schoolId) as { c: number })?.c || 0);
+    let paySeq = ((db.prepare(`SELECT COUNT(*) as c FROM payments WHERE school_id = ?`).get(schoolId) as { c: number })?.c || 0);
+
+    const results: Array<{
+      rowNumber: number;
+      index: number;
+      studentId: string;
+      studentName: string;
+      admissionNumber: string;
+      amountKobo: number;
+      amountNaira: number;
+      action: 'APPLIED_TO_EXISTING' | 'CREATED_PAID_INVOICE';
+      invoiceNumber: string;
+      receiptNumber: string;
+      paymentReference: string;
+      status: 'IMPORTED';
+    }> = [];
+    const skipped: Array<{ rowNumber: number; identifier: string; reason: string }> = [];
+
+    let importedCount = 0;
+    let appliedToExistingCount = 0;
+    let createdPaidInvoicesCount = 0;
+    let skippedCount = 0;
+    let totalImportedKobo = 0;
+
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i] || {};
+      const rowNumber = i + 1;
+      const rawIdentifier = String(r.student_identifier || r.admission_number || r.student_name || r.student_id || '').trim();
+      const amountKobo = r.amount_kobo !== undefined ? Math.round(Number(r.amount_kobo)) : toKobo(r.amount ?? 0);
+      if (!Number.isFinite(amountKobo) || amountKobo <= 0) {
+        skippedCount++;
+        skipped.push({ rowNumber, identifier: rawIdentifier || `Row ${rowNumber}`, reason: 'Amount must be greater than zero' });
+        continue;
+      }
+
+      // Resolve student strictly within school tenant
+      let student: any = null;
+      if (r.student_id) {
+        student = db.prepare(`SELECT * FROM students WHERE id = ? AND school_id = ? AND (is_deleted = 0 OR is_deleted IS NULL)`).get(String(r.student_id).trim(), schoolId);
+      }
+      if (!student && (r.admission_number || r.student_identifier)) {
+        const admCandidate = String(r.admission_number || r.student_identifier).trim();
+        student = db.prepare(`SELECT * FROM students WHERE school_id = ? AND LOWER(TRIM(admission_number)) = LOWER(TRIM(?)) AND (is_deleted = 0 OR is_deleted IS NULL)`).get(schoolId, admCandidate);
+      }
+      if (!student && (r.student_name || r.student_identifier)) {
+        const nameCandidate = String(r.student_name || r.student_identifier).trim();
+        student = db.prepare(`SELECT * FROM students WHERE school_id = ? AND LOWER(TRIM(full_name)) = LOWER(TRIM(?)) AND (is_deleted = 0 OR is_deleted IS NULL)`).get(schoolId, nameCandidate);
+      }
+
+      if (!student) {
+        skippedCount++;
+        skipped.push({ rowNumber, identifier: rawIdentifier || `Row ${rowNumber}`, reason: 'Student not found in school directory' });
+        continue;
+      }
+
+      const rawMethod = String(r.payment_method || fallbackMethod).toUpperCase().replace(/\s+/g, '_');
+      const method = validMethods.includes(rawMethod) ? rawMethod : fallbackMethod;
+      const payDate = (r.payment_date && /^\d{4}-\d{2}-\d{2}$/.test(String(r.payment_date).trim()))
+        ? String(r.payment_date).trim()
+        : default_payment_date;
+      const rowNotes = [r.notes, notes, 'Bulk imported paid fee'].filter(Boolean).join(' · ');
+
+      // Optional idempotent duplicate reference guard
+      const externalRef = r.reference ? String(r.reference).trim() : '';
+      if (externalRef) {
+        const dupRef = db.prepare(`
+          SELECT id FROM payments
+          WHERE school_id = ? AND (payment_reference = ? OR provider_reference = ?) AND status != 'CANCELLED'
+        `).get(schoolId, externalRef, externalRef);
+        if (dupRef) {
+          skippedCount++;
+          skipped.push({
+            rowNumber,
+            identifier: student.admission_number || student.full_name,
+            reason: `Duplicate reference "${externalRef}" already imported`,
+          });
+          continue;
+        }
+      }
+
+      const catId = resolveOrCreateCategoryId(
+        schoolId,
+        r.fee_category_id || resolvedDefaultCategoryId,
+        r.category_name || default_category_name
+      );
+      const catRow = catId ? (db.prepare(`SELECT name FROM fee_categories WHERE id = ? AND school_id = ?`).get(catId, schoolId) as any) : null;
+      const catLabel = r.category_name || catRow?.name || default_category_name || 'School Fees';
+
+      try {
+        let targetInvoice: any = null;
+        let action: 'APPLIED_TO_EXISTING' | 'CREATED_PAID_INVOICE' = 'CREATED_PAID_INVOICE';
+
+        if (mode === 'AUTO_APPLY_OR_CREATE') {
+          // Prefer matching session/term open invoice where amount fits remaining balance
+          const openInvoices = db.prepare(`
+            SELECT * FROM invoices
+            WHERE school_id = ? AND student_id = ? AND status NOT IN ('PAID', 'CANCELLED') AND balance >= ?
+            ORDER BY
+              CASE WHEN COALESCE(academic_session_id, '') = COALESCE(?, '') AND COALESCE(term_id, '') = COALESCE(?, '') THEN 0 ELSE 1 END,
+              created_at ASC
+            LIMIT 1
+          `).all(schoolId, student.id, amountKobo, academic_session_id || null, term_id || null) as any[];
+          if (openInvoices.length > 0) {
+            targetInvoice = openInvoices[0];
+            action = 'APPLIED_TO_EXISTING';
+          }
+        }
+
+        const paidAt = new Date().toISOString();
+        paySeq += 1;
+        let internalRef = generateInternalPaymentReference(slug, paySeq);
+        while (db.prepare(`SELECT id FROM payments WHERE school_id = ? AND (payment_reference = ? OR internal_reference = ?)`).get(schoolId, internalRef, internalRef)) {
+          paySeq += 1;
+          internalRef = generateInternalPaymentReference(slug, paySeq);
+        }
+        const paymentRef = externalRef || internalRef;
+        const paymentId = `pay_${crypto.randomBytes(8).toString('hex')}`;
+
+        let previousBalanceKobo = amountKobo;
+        let currentBalanceKobo = 0;
+        let invoiceId = '';
+        let invoiceNumber = '';
+
+        db.exec('BEGIN TRANSACTION;');
+        try {
+          if (targetInvoice) {
+            invoiceId = targetInvoice.id;
+            invoiceNumber = targetInvoice.invoice_number;
+            previousBalanceKobo = Number(targetInvoice.balance) || 0;
+            const nextPaid = (Number(targetInvoice.amount_paid) || 0) + amountKobo;
+            currentBalanceKobo = Math.max(0, (Number(targetInvoice.total) || 0) - nextPaid);
+            const nextStatus = determineInvoiceStatus(Number(targetInvoice.total) || 0, nextPaid, targetInvoice.due_date, targetInvoice.status);
+
+            db.prepare(`
+              UPDATE invoices SET amount_paid = ?, balance = ?, status = ?, updated_at = CURRENT_TIMESTAMP
+              WHERE id = ? AND school_id = ?
+            `).run(nextPaid, currentBalanceKobo, nextStatus, invoiceId, schoolId);
+          } else {
+            invSeq += 1;
+            invoiceNumber = generateInvoiceNumber(student.admission_number || 'INV', invSeq);
+            while (db.prepare(`SELECT id FROM invoices WHERE school_id = ? AND invoice_number = ?`).get(schoolId, invoiceNumber)) {
+              invSeq += 1;
+              invoiceNumber = generateInvoiceNumber(student.admission_number || 'INV', invSeq);
+            }
+            invoiceId = `inv_${crypto.randomBytes(8).toString('hex')}`;
+            previousBalanceKobo = amountKobo;
+            currentBalanceKobo = 0;
+
+            db.prepare(`
+              INSERT INTO invoices (
+                id, school_id, student_id, invoice_number, academic_session_id, term_id, class_id,
+                issue_date, due_date, subtotal, discount, total, amount_paid, balance, status, notes
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, 'PAID', ?)
+            `).run(
+              invoiceId,
+              schoolId,
+              student.id,
+              invoiceNumber,
+              academic_session_id || student.academic_session_id || null,
+              term_id || null,
+              student.class_id || null,
+              payDate,
+              payDate,
+              amountKobo,
+              amountKobo,
+              amountKobo,
+              rowNotes
+            );
+
+            db.prepare(`
+              INSERT INTO invoice_items (id, school_id, invoice_id, fee_category_id, description, quantity, unit_amount, total_amount)
+              VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+            `).run(
+              `ii_${crypto.randomBytes(8).toString('hex')}`,
+              schoolId,
+              invoiceId,
+              catId,
+              catLabel,
+              amountKobo,
+              amountKobo
+            );
+          }
+
+          db.prepare(`
+            INSERT INTO payments (
+              id, school_id, invoice_id, student_id, payment_reference, internal_reference,
+              amount, currency, payment_method, provider, provider_reference, status,
+              payment_date, paid_at, verified_at, verified_by, notes, received_by, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'NGN', ?, 'MANUAL', ?, 'SUCCESS', ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+          `).run(
+            paymentId,
+            schoolId,
+            invoiceId,
+            student.id,
+            paymentRef,
+            internalRef,
+            amountKobo,
+            method,
+            externalRef || null,
+            payDate,
+            paidAt,
+            paidAt,
+            req.user?.id || null,
+            rowNotes,
+            req.user?.id || null
+          );
+
+          db.exec('COMMIT;');
+        } catch (txnErr) {
+          try { db.exec('ROLLBACK;'); } catch {}
+          throw txnErr;
+        }
+
+        const receipt = issueOfficialReceipt({
+          schoolId,
+          paymentId,
+          invoiceId,
+          studentId: student.id,
+          amountKobo,
+          previousBalanceKobo,
+          currentBalanceKobo,
+          issuedBy: req.user?.id,
+          notes: rowNotes,
+        });
+
+        importedCount++;
+        totalImportedKobo += amountKobo;
+        if (action === 'APPLIED_TO_EXISTING') appliedToExistingCount++;
+        else createdPaidInvoicesCount++;
+
+        results.push({
+          rowNumber,
+          index: i,
+          studentId: student.id,
+          studentName: student.full_name,
+          admissionNumber: student.admission_number || '',
+          amountKobo,
+          amountNaira: toNaira(amountKobo),
+          action,
+          invoiceNumber,
+          receiptNumber: receipt.receiptNumber,
+          paymentReference: paymentRef,
+          status: 'IMPORTED',
+        });
+      } catch (rowErr: any) {
+        skippedCount++;
+        skipped.push({
+          rowNumber,
+          identifier: student.admission_number || student.full_name,
+          reason: safeClientError(rowErr, 'Could not import row'),
+        });
+      }
+    }
+
+    logAudit({
+      actorId: req.user?.id,
+      actorEmail: req.user?.email,
+      schoolId,
+      action: 'BULK_IMPORT_PAID_FEES',
+      entity: 'PAYMENT',
+      entityId: schoolId,
+      ipAddress: req.ip,
+      metadata: {
+        totalRows: rows.length,
+        importedCount,
+        appliedToExistingCount,
+        createdPaidInvoicesCount,
+        skippedCount,
+        totalImportedKobo,
+      },
+    });
+
+    const totalImportedNaira = toNaira(totalImportedKobo);
+
     return res.status(201).json({
       success: true,
-      message: `Successfully generated ${generatedInvoices.length} invoices.`,
-      count: generatedInvoices.length,
-      invoices: generatedInvoices,
+      importedCount,
+      appliedToExistingCount,
+      createdPaidInvoicesCount,
+      newPaidInvoicesCreated: createdPaidInvoicesCount,
+      skippedCount,
+      totalImportedKobo,
+      totalImportedNaira,
+      totalAmountKobo: totalImportedKobo,
+      totalAmountNaira: totalImportedNaira,
+      message: `Imported ${importedCount} paid fee record(s) totaling ₦${totalImportedNaira.toLocaleString(undefined, { minimumFractionDigits: 2 })}${skippedCount > 0 ? ` (${skippedCount} skipped)` : ''}.`,
+      results,
+      skipped,
     });
-  } catch (err: any) { console.error('[GENERATE_ERROR_LOG]:', err); return res.status(500).json({ error: 'GENERATE_FAILED', message: safeClientError(err) }); }
   }
 );
 

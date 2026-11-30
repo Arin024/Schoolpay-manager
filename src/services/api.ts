@@ -1101,7 +1101,20 @@ export const api = {
     });
   },
 
-  // --- Step 3: Fee Structures ---
+  async seedDefaultFeeCategories(names?: string[]): Promise<{
+    success: boolean;
+    createdCount: number;
+    categories: FeeCategoryItem[];
+    message: string;
+  }> {
+    return safeFetch(`${API_BASE}/school/fee-categories/seed-defaults`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify(names ? { names } : {}),
+    });
+  },
+
+  // --- Fee Structures ---
   async getFeeStructures(params?: { class_id?: string; session_id?: string; term_id?: string }): Promise<{ feeStructures: FeeStructureDef[]; count: number }> {
     const query = new URLSearchParams();
     if (params?.class_id) query.set('class_id', params.class_id);
@@ -1119,9 +1132,11 @@ export const api = {
     class_id?: string;
     academic_session_id?: string;
     term_id?: string;
+    billing_cycle?: 'PER_TERM' | 'PER_SEMESTER' | 'PER_SESSION' | 'ONE_TIME';
     items: Array<{
-      fee_category_id: string;
-      amount?: number;
+      fee_category_id?: string;
+      category_name?: string;
+      amount?: number | string;
       amount_kobo?: number;
       compulsory?: boolean;
       due_date?: string;
@@ -1130,6 +1145,34 @@ export const api = {
   }): Promise<{ feeStructure: FeeStructureDef }> {
     return safeFetch(`${API_BASE}/school/fee-structures`, {
       method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify(data),
+    });
+  },
+
+  async updateFeeStructure(
+    id: string,
+    data: {
+      name?: string;
+      description?: string;
+      class_id?: string | null;
+      academic_session_id?: string | null;
+      term_id?: string | null;
+      billing_cycle?: 'PER_TERM' | 'PER_SEMESTER' | 'PER_SESSION' | 'ONE_TIME';
+      status?: 'ACTIVE' | 'INACTIVE';
+      items?: Array<{
+        fee_category_id?: string;
+        category_name?: string;
+        amount?: number | string;
+        amount_kobo?: number;
+        compulsory?: boolean;
+        due_date?: string;
+        description?: string;
+      }>;
+    }
+  ): Promise<{ success: boolean; feeStructure: FeeStructureDef; message: string }> {
+    return safeFetch(`${API_BASE}/school/fee-structures/${id}`, {
+      method: 'PUT',
       headers: getAuthHeaders(),
       body: JSON.stringify(data),
     });
@@ -1153,7 +1196,7 @@ export const api = {
     });
   },
 
-  // --- Step 3: Invoices ---
+  // --- Invoices ---
   async getInvoices(params?: {
     student_id?: string;
     class_id?: string;
@@ -1195,20 +1238,66 @@ export const api = {
     notes?: string;
     items: Array<{
       fee_category_id?: string;
+      category_name?: string;
       description: string;
       quantity?: number;
-      unit_amount?: number;
+      unit_amount?: number | string;
       unit_amount_kobo?: number;
     }>;
     discounts?: Array<{
       type: string;
-      amount?: number;
+      amount?: number | string;
       amount_kobo?: number;
       percentage?: number;
       reason: string;
     }>;
   }): Promise<{ invoice: InvoiceDef }> {
     return safeFetch(`${API_BASE}/school/invoices`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify(data),
+    });
+  },
+
+  async updateInvoice(
+    id: string,
+    data: {
+      due_date?: string;
+      academic_session_id?: string | null;
+      term_id?: string | null;
+      notes?: string;
+      items?: Array<{
+        fee_category_id?: string;
+        category_name?: string;
+        description: string;
+        quantity?: number;
+        unit_amount?: number | string;
+        unit_amount_kobo?: number;
+      }>;
+    }
+  ): Promise<{ success: boolean; invoice: InvoiceDef; message: string }> {
+    return safeFetch(`${API_BASE}/school/invoices/${id}`, {
+      method: 'PUT',
+      headers: getAuthHeaders(),
+      body: JSON.stringify(data),
+    });
+  },
+
+  async bulkAdjustInvoices(data: {
+    action_type: 'ADD_FEE_ITEM' | 'APPLY_DISCOUNT';
+    class_id?: string;
+    academic_session_id?: string;
+    term_id?: string;
+    invoice_ids?: string[];
+    fee_category_id?: string;
+    category_name?: string;
+    description?: string;
+    amount?: number | string;
+    percentage?: number;
+    discount_type?: 'FIXED' | 'PERCENTAGE' | 'SCHOLARSHIP' | 'WAIVER';
+    reason?: string;
+  }): Promise<{ success: boolean; updatedCount: number; skippedCount: number; message: string }> {
+    return safeFetch(`${API_BASE}/school/invoices/bulk-adjust`, {
       method: 'POST',
       headers: getAuthHeaders(),
       body: JSON.stringify(data),
@@ -1223,7 +1312,8 @@ export const api = {
     due_date: string;
     issue_date?: string;
     notes?: string;
-  }): Promise<{ count: number; message: string; invoices: any[] }> {
+    skip_existing?: boolean;
+  }): Promise<{ count: number; skippedCount?: number; message: string; invoices: any[] }> {
     return safeFetch(`${API_BASE}/school/invoices/generate-bulk`, {
       method: 'POST',
       headers: getAuthHeaders(),
@@ -1241,7 +1331,7 @@ export const api = {
 
   async applyInvoiceDiscount(
     invoiceId: string,
-    data: { type: string; amount?: number; amount_kobo?: number; percentage?: number; reason: string }
+    data: { type: string; amount?: number | string; amount_kobo?: number; percentage?: number; reason: string }
   ): Promise<{ success: boolean; invoice: any; discount: any }> {
     return safeFetch(`${API_BASE}/school/invoices/${invoiceId}/discounts`, {
       method: 'POST',
@@ -1252,7 +1342,7 @@ export const api = {
 
   async recordInvoicePayment(
     invoiceId: string,
-    data: { amount?: number; amount_kobo?: number; payment_method: string; payment_date?: string; notes?: string }
+    data: { amount?: number | string; amount_kobo?: number; payment_method: string; payment_date?: string; notes?: string }
   ): Promise<{ success: boolean; invoice: any; payment: any }> {
     return safeFetch(`${API_BASE}/school/invoices/${invoiceId}/payments`, {
       method: 'POST',
@@ -1261,7 +1351,7 @@ export const api = {
     });
   },
 
-  // --- Step 4: Payments, Receipts, Gateways & Notifications ---
+  // --- Payments, Receipts, Gateways & Notifications ---
   async getPayments(params?: {
     student_id?: string;
     class_id?: string;
@@ -1304,7 +1394,7 @@ export const api = {
   async recordPayment(
     invoiceId: string,
     data: {
-      amount?: number;
+      amount?: number | string;
       amount_kobo?: number;
       payment_method: string;
       provider?: string;
@@ -1319,6 +1409,90 @@ export const api = {
       headers: getAuthHeaders(),
       body: JSON.stringify(data),
     });
+  },
+
+  async bulkImportPaidFees(data: {
+    academic_session_id?: string;
+    term_id?: string;
+    default_fee_category_id?: string;
+    default_category_name?: string;
+    default_payment_method?: string;
+    default_payment_date?: string;
+    mode?: 'AUTO_APPLY_OR_CREATE' | 'CREATE_NEW_PAID_INVOICE';
+    rows: Array<{
+      student_id?: string;
+      student_identifier?: string;
+      student_name?: string;
+      amount: number | string;
+      fee_category_id?: string;
+      category_name?: string;
+      description?: string;
+      payment_method?: string;
+      payment_date?: string;
+      reference?: string;
+      notes?: string;
+    }>;
+  }): Promise<{
+    success: boolean;
+    importedCount: number;
+    appliedToExistingCount: number;
+    createdPaidInvoicesCount: number;
+    skippedCount: number;
+    totalImportedKobo: number;
+    totalImportedNaira: number;
+    results: Array<{
+      rowNumber: number;
+      studentName: string;
+      admissionNumber: string;
+      amountNaira: number;
+      action: 'APPLIED_TO_EXISTING' | 'CREATED_PAID_INVOICE';
+      invoiceNumber: string;
+      receiptNumber: string;
+      paymentReference: string;
+    }>;
+    skipped: Array<{ rowNumber: number; identifier: string; reason: string }>;
+    message: string;
+  }> {
+    return safeFetch(`${API_BASE}/school/payments/bulk-import`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify(data),
+    });
+  },
+
+  async downloadFinanceCsv(
+    type: 'invoices' | 'payments',
+    params?: { status?: string; academic_session_id?: string }
+  ): Promise<void> {
+    const query = new URLSearchParams({ type });
+    if (params?.status) query.set('status', params.status);
+    if (params?.academic_session_id) query.set('academic_session_id', params.academic_session_id);
+
+    const headers = getAuthHeaders();
+    delete headers['Content-Type'];
+    const resp = await fetch(`${API_BASE}/school/finance/reports/export-csv?${query.toString()}`, {
+      method: 'GET',
+      headers,
+    });
+    if (!resp.ok) {
+      let msg = `Export failed (${resp.status})`;
+      try {
+        const err = await resp.json();
+        msg = err.message || msg;
+      } catch {
+        // ignore JSON parse failure
+      }
+      throw new Error(msg);
+    }
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `school_${type}_${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   },
 
   async verifyPayment(paymentId: string) {

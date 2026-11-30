@@ -1,6 +1,7 @@
 import React from 'react';
 import { Printer, X, CheckCircle, ShieldCheck, Download, School as SchoolIcon, Receipt } from 'lucide-react';
 import { ReceiptItem } from '../../types/index.js';
+import { ModalPortal } from '../common/ModalPortal.js';
 
 interface PrintableReceiptModalProps {
   receipt: ReceiptItem | null;
@@ -33,7 +34,8 @@ export const PrintableReceiptModal: React.FC<PrintableReceiptModalProps> = ({
   ).toLocaleString('en-NG', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
   return (
-    <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 print:p-0 print:bg-white print:static">
+    <ModalPortal onEscape={onClose}>
+      <div className="fixed inset-0 z-[9999] overflow-y-auto bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 print:p-0 print:bg-white print:static">
       <div className="relative w-full max-w-3xl bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden print:border-none print:shadow-none print:w-full print:max-w-none">
         
         {/* Modal Controls - Hidden during print */}
@@ -238,5 +240,6 @@ export const PrintableReceiptModal: React.FC<PrintableReceiptModalProps> = ({
 
       </div>
     </div>
+    </ModalPortal>
   );
 };

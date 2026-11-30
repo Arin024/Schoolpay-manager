@@ -347,6 +347,23 @@ export async function initDatabase() {
             'ALTER TABLE class_arms ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ',
             'ALTER TABLE class_arms ADD COLUMN IF NOT EXISTS deleted_by VARCHAR(64)',
             'ALTER TABLE class_arms ADD COLUMN IF NOT EXISTS deletion_reason TEXT',
+            'ALTER TABLE fee_categories ADD COLUMN IF NOT EXISTS status VARCHAR(32) DEFAULT \'ACTIVE\'',
+            'ALTER TABLE fee_structures ADD COLUMN IF NOT EXISTS description TEXT',
+            'ALTER TABLE fee_structures ADD COLUMN IF NOT EXISTS status VARCHAR(32) DEFAULT \'ACTIVE\'',
+            'ALTER TABLE fee_structures ADD COLUMN IF NOT EXISTS billing_cycle VARCHAR(32) DEFAULT \'PER_TERM\'',
+            'ALTER TABLE fee_structures ALTER COLUMN academic_session_id DROP NOT NULL',
+            'ALTER TABLE fee_structures ALTER COLUMN term_id DROP NOT NULL',
+            'ALTER TABLE fee_structure_items ADD COLUMN IF NOT EXISTS school_id VARCHAR(64)',
+            'ALTER TABLE fee_structure_items ADD COLUMN IF NOT EXISTS compulsory INTEGER DEFAULT 1',
+            'ALTER TABLE fee_structure_items ADD COLUMN IF NOT EXISTS due_date TEXT',
+            'ALTER TABLE fee_structure_items ADD COLUMN IF NOT EXISTS description TEXT',
+            'ALTER TABLE invoice_items ADD COLUMN IF NOT EXISTS school_id VARCHAR(64)',
+            'ALTER TABLE invoice_items ADD COLUMN IF NOT EXISTS quantity INTEGER DEFAULT 1',
+            'ALTER TABLE invoice_items ADD COLUMN IF NOT EXISTS unit_amount BIGINT DEFAULT 0',
+            'ALTER TABLE invoice_items ADD COLUMN IF NOT EXISTS total_amount BIGINT DEFAULT 0',
+            'ALTER TABLE invoice_discounts ADD COLUMN IF NOT EXISTS school_id VARCHAR(64)',
+            'ALTER TABLE invoice_discounts ADD COLUMN IF NOT EXISTS percentage NUMERIC DEFAULT 0',
+            'ALTER TABLE invoice_discounts ADD COLUMN IF NOT EXISTS authorized_by VARCHAR(64)',
           ];
           for (const stmt of alterStatements) {
             try {
@@ -956,6 +973,15 @@ function migrateStep4Columns() {
     } catch (e) {}
   }
 
+
+  // Ensure fee_structures table has billing_cycle column in SQLite
+  const feeStructTableExists = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='fee_structures'").get();
+  if (feeStructTableExists) {
+    const fsCols = db.prepare('PRAGMA table_info(fee_structures)').all().map((c: any) => c.name);
+    if (!fsCols.includes('billing_cycle')) {
+      try { db.exec("ALTER TABLE fee_structures ADD COLUMN billing_cycle TEXT DEFAULT 'PER_TERM';"); } catch (e) {}
+    }
+  }
 
   // Ensure invoices table has fee_structure_id and discount_amount columns
   const invoicesTableExists = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='invoices'").get();
