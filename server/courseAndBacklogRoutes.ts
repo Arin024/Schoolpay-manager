@@ -54,12 +54,119 @@ function sanitizeCourseType(val: unknown): 'CORE' | 'ELECTIVE' | 'GENERAL' {
   return 'CORE';
 }
 
+function normalizeSubjectCodeKey(code?: string | null): string {
+  return String(code || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[\s\-_/]+/g, '');
+}
+
+function normalizeSubjectNameKey(name?: string | null): string {
+  return String(name || '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
+/**
+ * True when a user-supplied code is a genuine structured course code (e.g. "FHC 111", "CSC101", "MTH-204A"),
+ * rather than a truncated 5-letter auto-prefix like "INTTO" or "COMHE".
+ */
+function isStructuredCourseCode(code?: string | null): boolean {
+  const clean = String(code || '').trim();
+  return /^[A-Za-z]{2,8}[\s\-/]?\d{2,4}[A-Za-z]?$/.test(clean);
+}
+
 function generateDefaultCode(name: string): string {
-  const words = name.trim().split(/\s+/).filter(Boolean);
-  if (words.length >= 2) {
-    return (words[0].slice(0, 3) + words[1].slice(0, 2)).toUpperCase();
+  const clean = name.trim().replace(/\s+/g, ' ');
+  const words = clean.split(' ').filter(Boolean);
+  const stopWords = new Set(['to', 'of', 'and', 'in', 'for', 'the', 'on', 'with', 'a', 'an']);
+  const meaningful = words.filter((w) => !stopWords.has(w.toLowerCase()));
+  const baseWords = meaningful.length > 0 ? meaningful : words;
+
+  let prefix = '';
+  if (baseWords.length >= 2) {
+    prefix = (baseWords[0].replace(/[^A-Za-z0-9]/g, '').slice(0, 3) + baseWords[1].replace(/[^A-Za-z0-9]/g, '').slice(0, 3)).toUpperCase();
+  } else {
+    prefix = clean.replace(/[^A-Za-z0-9]/g, '').slice(0, 6).toUpperCase() || 'SUB';
   }
-  return name.replace(/[^A-Za-z0-9]/g, '').slice(0, 6).toUpperCase() || 'SUB';
+  const hash = crypto.createHash('sha1').update(normalizeSubjectNameKey(clean)).digest('hex').slice(0, 3).toUpperCase();
+  return `${prefix.slice(0, 6)}${hash}`;
+}
+
+function generateUniqueSubjectCode(
+  name: string,
+  existingSubjects: Array<{ code?: string | null }>
+): string {
+  const used = new Set(existingSubjects.map((s) => normalizeSubjectCodeKey(s.code)).filter(Boolean));
+  const candidate = generateDefaultCode(name).slice(0, 32);
+  if (!used.has(normalizeSubjectCodeKey(candidate))) {
+    return candidate;
+  }
+  const base = candidate.slice(0, 6) || 'SUB';
+  for (let n = 1; n <= 999; n++) {
+    const next = `${base}${n}`;
+    if (!used.has(normalizeSubjectCodeKey(next))) {
+      return next;
+    }
+  }
+  return `${base}${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+}
+
+/**
+ * Strictly matches an uploaded course/subject against existing subjects in scope
+ * WITHOUT ever colliding two distinct courses onto the same subject_id:
+ * 1. Exact normalized course name match within scope (unless both have conflicting structured course codes like FHC111 vs FHC112).
+ * 2. Exact structured course code match (e.g. "FHC 111" == "FHC111") within scope when user explicitly supplied a structured code.
+ * 3. Exact explicit non-structured code match ONLY when the uploaded row has no distinct different name (code-only row).
+ */
+function findMatchingSubjectStrict(
+  subjects: any[],
+  opts: {
+    explicitCode: string;
+    subjectName: string;
+    classId?: string | null;
+    department?: string | null;
+  }
+): any | null {
+  const nameKey = normalizeSubjectNameKey(opts.subjectName);
+  const explicitCode = String(opts.explicitCode || '').trim().toUpperCase();
+  const explicitCodeKey = normalizeSubjectCodeKey(explicitCode);
+  const hasStructuredCode = isStructuredCourseCode(explicitCode);
+  const cleanDept = String(opts.department || '').trim().toLowerCase();
+
+  const inScope = subjects.filter((s) => {
+    if (Number(s.is_deleted || 0) === 1) return false;
+    const classOk = !opts.classId || !s.class_id || s.class_id === opts.classId;
+    const deptOk = !cleanDept || !s.department || String(s.department).trim().toLowerCase() === cleanDept;
+    return classOk && deptOk;
+  });
+
+  // Priority 1: Exact structured course code match (e.g. FHC 111 === FHC111)
+  if (hasStructuredCode && explicitCodeKey) {
+    const byStructuredCode = inScope.find((s) => normalizeSubjectCodeKey(s.code) === explicitCodeKey);
+    if (byStructuredCode) return byStructuredCode;
+  }
+
+  // Priority 2: Exact normalized subject name match (guard against conflicting structured course codes like FHC111 vs FHC112)
+  if (nameKey) {
+    const byName = inScope.find((s) => {
+      if (normalizeSubjectNameKey(s.name) !== nameKey) return false;
+      if (hasStructuredCode && isStructuredCourseCode(s.code)) {
+        return normalizeSubjectCodeKey(s.code) === explicitCodeKey;
+      }
+      return true;
+    });
+    if (byName) return byName;
+  }
+
+  // Priority 3: Explicit non-structured code match ONLY when row is code-only (name absent or equals code)
+  if (explicitCodeKey && (!nameKey || normalizeSubjectCodeKey(opts.subjectName) === explicitCodeKey)) {
+    const byRawCode = inScope.find((s) => normalizeSubjectCodeKey(s.code) === explicitCodeKey);
+    if (byRawCode) return byRawCode;
+  }
+
+  return null;
 }
 
 // ==============================================================================
@@ -125,7 +232,7 @@ courseAndBacklogRouter.post(
         }
 
         const rawCode = String(raw.code || '').trim().toUpperCase().slice(0, 32);
-        const cleanCode = rawCode || generateDefaultCode(cleanName).slice(0, 32);
+        const rawCodeKey = normalizeSubjectCodeKey(rawCode);
         const cleanUnits = sanitizeCreditUnits(raw.credit_units, 3);
         const cleanType = sanitizeCourseType(raw.course_type);
         const rawDept =
@@ -150,33 +257,37 @@ courseAndBacklogRouter.post(
           if (match) resolvedClassId = match.id;
         }
 
-        // 1. Match active subject within same tenant + same class + same semester + same department scope by code or name
+        // 1. Match active subject within same tenant + same class + same semester + same department scope
+        //    NEVER match two differently named courses via an auto-generated code!
         const normDept = (cleanDept || '').toLowerCase();
+        const normNameKey = normalizeSubjectNameKey(cleanName);
         let existing = existingSubjects.find((s) => {
           if (Number(s.is_deleted || 0) === 1) return false;
           const sameClass = (s.class_id || null) === resolvedClassId;
           const sameSem = (normalizeSemesterTag(s.semester_tag) || null) === cleanSemTag;
           const sameDept = String(s.department || '').trim().toLowerCase() === normDept;
           if (!sameClass || !sameSem || !sameDept) return false;
-          const sameCode = cleanCode && String(s.code || '').trim().toUpperCase() === cleanCode;
-          const sameName = String(s.name || '').trim().toLowerCase() === cleanName.toLowerCase();
-          return sameCode || sameName;
+          const sameExplicitCode = Boolean(rawCodeKey) && normalizeSubjectCodeKey(s.code) === rawCodeKey;
+          const sameName = normalizeSubjectNameKey(s.name) === normNameKey;
+          return sameExplicitCode || sameName;
         });
 
-        // 2. If not active in this scope, check for a soft-deleted subject with the same name+department/code so we cleanly reactivate it
+        // 2. If not active in this scope, check for a soft-deleted subject with the same name+department or explicit code
         if (!existing) {
           existing = existingSubjects.find((s) => {
             if (Number(s.is_deleted || 0) !== 1) return false;
             const sameDept = String(s.department || '').trim().toLowerCase() === normDept;
-            const sameName = String(s.name || '').trim().toLowerCase() === cleanName.toLowerCase() && sameDept;
-            const sameCode =
-              cleanCode &&
-              String(s.code || '').trim().toUpperCase() === cleanCode &&
+            const sameName = normalizeSubjectNameKey(s.name) === normNameKey && sameDept;
+            const sameExplicitCode =
+              Boolean(rawCodeKey) &&
+              normalizeSubjectCodeKey(s.code) === rawCodeKey &&
               (s.class_id || null) === resolvedClassId &&
               sameDept;
-            return sameName || sameCode;
+            return sameName || sameExplicitCode;
           });
         }
+
+        const cleanCode = rawCode || existing?.code || generateUniqueSubjectCode(cleanName, existingSubjects);
 
         try {
           if (existing) {
@@ -1506,10 +1617,11 @@ async function analyzeBacklogRows(schoolId: string, rows: BacklogRowInput[]) {
     const termName = String(r.term_name || '').trim();
     const className = String(r.class_name || stu.class_name || '').trim();
     const deptName = String(r.department || '').trim();
-    const subjectName = String(r.subject_name || '').trim();
-    const subjectCode = String(r.subject_code || '').trim().toUpperCase() || (subjectName ? generateDefaultCode(subjectName) : '');
+    const subjectName = String(r.subject_name || '').trim().replace(/\s+/g, ' ');
+    // Keep explicit course code distinct from auto-generated code so plain subject titles NEVER collide!
+    const explicitSubjectCode = String(r.subject_code || '').trim().replace(/\s+/g, ' ').toUpperCase();
 
-    if (!sessionName || !termName || !className || (!subjectName && !subjectCode)) {
+    if (!sessionName || !termName || !className || (!subjectName && !explicitSubjectCode)) {
       invalidRows.push({
         row: i + 1,
         reason: 'Each row requires Session, Term/Semester, Class/Level, and Course/Subject Name or Code.',
@@ -1562,15 +1674,15 @@ async function analyzeBacklogRows(schoolId: string, rows: BacklogRowInput[]) {
     if (!clsByName.has(className.toLowerCase())) newClasses.add(className);
 
     const matchedCls = clsByName.get(className.toLowerCase()) || null;
-    const matchedSub = subjects.find(
-      (s) =>
-        ((subjectCode && String(s.code || '').trim().toUpperCase() === subjectCode) ||
-          (subjectName && String(s.name || '').trim().toLowerCase() === subjectName.toLowerCase())) &&
-        (!matchedCls || !s.class_id || s.class_id === matchedCls.id) &&
-        (!deptName || !s.department || String(s.department).trim().toLowerCase() === deptName.toLowerCase())
-    );
+    const matchedSub = findMatchingSubjectStrict(subjects, {
+      explicitCode: explicitSubjectCode,
+      subjectName: subjectName || explicitSubjectCode,
+      classId: matchedCls?.id || null,
+      department: deptName || stu.class_arm_name || null,
+    });
     if (!matchedSub) {
-      newSubjects.add(`${subjectCode || generateDefaultCode(subjectName)} — ${subjectName || subjectCode} (${units}u)`);
+      const displayCode = explicitSubjectCode || generateDefaultCode(subjectName || explicitSubjectCode);
+      newSubjects.add(`${displayCode} — ${subjectName || explicitSubjectCode} (${units}u)`);
     }
 
     validRows.push({
@@ -1586,8 +1698,8 @@ async function analyzeBacklogRows(schoolId: string, rows: BacklogRowInput[]) {
       term_name: termName,
       class_name: className,
       department: deptName || stu.class_arm_name || '',
-      subject_code: subjectCode,
-      subject_name: subjectName || matchedSub?.name || subjectCode,
+      subject_code: explicitSubjectCode,
+      subject_name: subjectName || matchedSub?.name || explicitSubjectCode,
       credit_units: units,
       ca_score: caScore,
       exam_score: examScore,
@@ -1596,11 +1708,20 @@ async function analyzeBacklogRows(schoolId: string, rows: BacklogRowInput[]) {
     });
   }
 
+  const uniqueSubjectKeys = new Set(
+    validRows.map((r) =>
+      isStructuredCourseCode(r.subject_code)
+        ? normalizeSubjectCodeKey(r.subject_code)
+        : normalizeSubjectNameKey(r.subject_name)
+    )
+  );
+
   return {
     validRows,
     invalidRows,
     currentYearRows,
     previousYearRows,
+    uniqueSubjectsCount: uniqueSubjectKeys.size,
     targetSessions: Array.from(targetSessionsSummary),
     willAutoCreate: {
       sessions: Array.from(newSessions),
@@ -1623,8 +1744,8 @@ courseAndBacklogRouter.post(
       if (rows.length === 0) {
         return res.status(400).json({ error: 'EMPTY_ROWS', message: 'Provide at least one result or record row to preview.' });
       }
-      if (rows.length > 2500) {
-        return res.status(400).json({ error: 'BATCH_TOO_LARGE', message: 'Maximum 2,500 rows per bulk results upload batch.' });
+      if (rows.length > 10000) {
+        return res.status(400).json({ error: 'BATCH_TOO_LARGE', message: 'Maximum 10,000 rows per bulk results upload batch.' });
       }
 
       const analysis = await analyzeBacklogRows(schoolId, rows);
@@ -1637,6 +1758,7 @@ courseAndBacklogRouter.post(
           rows_with_scores: analysis.validRows.filter((r) => r.has_score).length,
           rows_registration_only: analysis.validRows.filter((r) => !r.has_score).length,
           unique_students: new Set(analysis.validRows.map((r) => r.student_id)).size,
+          unique_subjects: analysis.uniqueSubjectsCount,
           current_year_rows: analysis.currentYearRows,
           previous_year_rows: analysis.previousYearRows,
           target_sessions: analysis.targetSessions,
@@ -1671,8 +1793,8 @@ courseAndBacklogRouter.post(
       if (rows.length === 0) {
         return res.status(400).json({ error: 'EMPTY_ROWS', message: 'Provide at least one result or record row to import.' });
       }
-      if (rows.length > 2500) {
-        return res.status(400).json({ error: 'BATCH_TOO_LARGE', message: 'Maximum 2,500 rows per bulk results upload batch.' });
+      if (rows.length > 10000) {
+        return res.status(400).json({ error: 'BATCH_TOO_LARGE', message: 'Maximum 10,000 rows per bulk results upload batch.' });
       }
 
       const analysis = await analyzeBacklogRows(schoolId, rows);
@@ -1774,20 +1896,21 @@ courseAndBacklogRouter.post(
           classesCreated += 1;
         }
 
-        // 4. Resolve or create course/subject with exact modifiable credit_units & semester tag
+        // 4. Resolve or create course/subject strictly without auto-code collisions
         const inferredSemTag: string | null = normalizeSemesterTag(term.name || row.term_name) || null;
         const cleanDept = row.department ? String(row.department).trim().slice(0, 120) : null;
-        let sub = subjects.find(
-          (s) =>
-            ((row.subject_code && String(s.code || '').trim().toUpperCase() === row.subject_code) ||
-              String(s.name || '').trim().toLowerCase() === row.subject_name.toLowerCase()) &&
-            (!s.class_id || s.class_id === cls.id) &&
-            (!cleanDept || !s.department || String(s.department).trim().toLowerCase() === cleanDept.toLowerCase())
-        );
+        let sub = findMatchingSubjectStrict(subjects, {
+          explicitCode: row.subject_code,
+          subjectName: row.subject_name,
+          classId: cls.id,
+          department: cleanDept,
+        });
         if (!sub) {
           const subId = newId('sub');
-          const safeSubName = row.subject_name.slice(0, 200);
-          const safeSubCode = row.subject_code.slice(0, 32);
+          const safeSubName = (row.subject_name || row.subject_code).slice(0, 200);
+          const safeSubCode = (
+            row.subject_code || generateUniqueSubjectCode(safeSubName, subjects)
+          ).slice(0, 32);
           await dualWrite(
             `INSERT INTO subjects (
                id, school_id, name, code, class_id, department, credit_units, course_type, semester_tag, status, is_deleted, created_at, updated_at

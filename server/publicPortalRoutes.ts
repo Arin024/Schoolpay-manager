@@ -8,6 +8,7 @@ import {
 } from './db.ts';
 import {
   hashPassword,
+  verifyPassword,
   generateSalt,
   createSessionAsync,
 } from './auth.ts';
@@ -43,6 +44,100 @@ function enforcePublicRateLimit(req: express.Request, res: express.Response): bo
     return false;
   }
   entry.count += 1;
+  return true;
+}
+
+// Per-admission-number failed verification tracker (brute-force protection)
+const admFailBuckets = new Map<string, { count: number; resetAt: number }>();
+const ADM_FAIL_WINDOW_MS = 10 * 60 * 1000;
+const ADM_FAIL_MAX = 8;
+
+function checkAdmLockout(key: string): boolean {
+  const now = Date.now();
+  const entry = admFailBuckets.get(key);
+  if (!entry || entry.resetAt <= now) return false;
+  return entry.count >= ADM_FAIL_MAX;
+}
+
+function recordAdmFailure(key: string): void {
+  const now = Date.now();
+  const entry = admFailBuckets.get(key);
+  if (!entry || entry.resetAt <= now) {
+    admFailBuckets.set(key, { count: 1, resetAt: now + ADM_FAIL_WINDOW_MS });
+  } else {
+    entry.count += 1;
+  }
+}
+
+function clearAdmFailure(key: string): void {
+  admFailBuckets.delete(key);
+}
+
+function tokenizeIdentityName(raw: unknown): string[] {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/['’`.-]+/g, ' ')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+/**
+ * Verifies that BOTH the supplied First Name and Surname genuinely match
+ * distinct parts of the student's enrolled name (handles schools where
+ * full_name or CSV imports store "SURNAME FIRSTNAME MIDDLENAME" or swap order,
+ * while strictly blocking impostors or duplicate-token guesses).
+ */
+function verifyStudentIdentityName(stu: any, inputFirstName: string, inputLastName: string): boolean {
+  const inFirstTokens = tokenizeIdentityName(inputFirstName);
+  const inLastTokens = tokenizeIdentityName(inputLastName);
+  if (inFirstTokens.length === 0 || inLastTokens.length === 0) return false;
+
+  const stuFirstTokens = tokenizeIdentityName(stu?.first_name);
+  const stuMiddleTokens = tokenizeIdentityName(stu?.middle_name);
+  const stuLastTokens = tokenizeIdentityName(stu?.last_name);
+  const stuFullTokens = tokenizeIdentityName(stu?.full_name);
+
+  // Direct structured match (exact or swapped first/last for schools that put surname first)
+  if (stuFirstTokens.length > 0 && stuLastTokens.length > 0) {
+    const fStr = stuFirstTokens.join(' ');
+    const lStr = stuLastTokens.join(' ');
+    const inF = inFirstTokens.join(' ');
+    const inL = inLastTokens.join(' ');
+    if ((inF === fStr && inL === lStr) || (inF === lStr && inL === fStr)) {
+      return true;
+    }
+  }
+
+  // Build canonical multiset of student's name tokens:
+  // Prefer full_name tokens when rich, unioned with any missing explicit first/middle/last tokens.
+  const poolTokens: string[] = [];
+  if (stuFullTokens.length >= 2) {
+    poolTokens.push(...stuFullTokens);
+    for (const extra of [...stuFirstTokens, ...stuMiddleTokens, ...stuLastTokens]) {
+      if (!poolTokens.includes(extra)) poolTokens.push(extra);
+    }
+  } else {
+    poolTokens.push(...stuFirstTokens, ...stuMiddleTokens, ...stuLastTokens);
+    for (const extra of stuFullTokens) {
+      if (!poolTokens.includes(extra)) poolTokens.push(extra);
+    }
+  }
+
+  if (poolTokens.length < 2) {
+    // Rare single-word student name record: require exact match on both inputs if single word
+    return poolTokens.length === 1 && inFirstTokens.join(' ') === poolTokens[0] && inLastTokens.join(' ') === poolTokens[0];
+  }
+
+  // Consume all tokens of inFirstTokens then inLastTokens from the multiset so
+  // guessing the same name twice (e.g. "Sofiat" + "Sofiat") fails unless the student has it twice.
+  const remaining = [...poolTokens];
+  for (const tok of [...inFirstTokens, ...inLastTokens]) {
+    const idx = remaining.indexOf(tok);
+    if (idx === -1) return false;
+    remaining.splice(idx, 1);
+  }
   return true;
 }
 
@@ -1148,15 +1243,18 @@ publicPortalRouter.post('/portal/activate', async (req, res) => {
 });
 
 // ==============================================================================
-// 5. ADMISSION-NUMBER-ONLY LOGIN FOR READ-ONLY STUDENT & PARENT PORTALS
+// 5. IDENTITY-VERIFIED STUDENT & PARENT PORTAL LOGIN
 // POST /api/v1/public/portal/admission-login
-// Allows verified enrolled students & parents to sign in with ONLY the
-// school-generated Admission Number (no password/email needed).
+// Requires:
+//   - School-generated Admission / Matric Number
+//   - Student's First Name AND Surname (verified against enrolled record)
+//   - Personal Secret Portal PIN (4–8 digits, server-hashed) when enabled by student
 // Security Guarantees:
+// - Prevents unauthorized login with another student's admission number.
+// - Per-admission-number brute-force lockout + generic anti-enumeration 401 errors.
 // - Strictly limited to read-only STUDENT or PARENT portals.
 // - Rejects SUPER_ADMIN, SCHOOL_OWNER, SCHOOL_ADMIN, BURSAR, or TEACHER accounts.
 // - Enforces tenant isolation & admin account deactivation (is_active = 0).
-// - Creates and persists child-scoped portal user/links in PG & SQLite cleanly.
 // ==============================================================================
 publicPortalRouter.post('/portal/admission-login', async (req, res) => {
   if (!enforcePublicRateLimit(req, res)) return;
@@ -1164,25 +1262,38 @@ publicPortalRouter.post('/portal/admission-login', async (req, res) => {
   try {
     const {
       admission_number,
+      first_name,
+      last_name,
+      portal_pin,
       portal_type = 'STUDENT',
       school_id,
       school_slug,
     } = req.body || {};
 
     const cleanAdm = String(admission_number || '').trim();
+    const cleanFirst = String(first_name || '').trim();
+    const cleanLast = String(last_name || '').trim();
+    const cleanPin = String(portal_pin || '').trim();
     const portalType = String(portal_type || 'STUDENT').toUpperCase();
 
     if (!cleanAdm) {
       return res.status(400).json({
         error: 'MISSING_ADMISSION_NUMBER',
-        message: 'Please enter the student admission number generated by your school.',
+        message: 'Please enter the student admission or matric number issued by your school.',
+      });
+    }
+
+    if (!cleanFirst || !cleanLast) {
+      return res.status(400).json({
+        error: 'MISSING_STUDENT_NAME',
+        message: 'For your privacy, please enter both your First Name and Surname along with your Admission / Matric Number.',
       });
     }
 
     if (!['STUDENT', 'PARENT'].includes(portalType)) {
       return res.status(400).json({
         error: 'INVALID_PORTAL_TYPE',
-        message: 'Admission-number login is only allowed for Student and Parent portals.',
+        message: 'Portal quick sign-in is only allowed for Student and Parent portals.',
       });
     }
 
@@ -1198,6 +1309,21 @@ publicPortalRouter.post('/portal/admission-login', async (req, res) => {
         });
       }
     }
+
+    const lockoutKey = `${scopedSchool?.id || 'global'}:${cleanAdm.toLowerCase()}`;
+    if (checkAdmLockout(lockoutKey)) {
+      return res.status(429).json({
+        error: 'TOO_MANY_ATTEMPTS',
+        message: 'Too many unsuccessful sign-in attempts for this admission number. Please wait 10 minutes before trying again.',
+      });
+    }
+
+    const genericInvalidResponse = () =>
+      res.status(401).json({
+        error: 'INVALID_STUDENT_CREDENTIALS',
+        message:
+          'Student details could not be verified. Check your Admission / Matric Number, First Name, Surname, and Portal PIN (if set).',
+      });
 
     // 1. Find matching non-deleted student(s) across authoritative PG (or SQLite fallback)
     let matchedRows: any[] = [];
@@ -1256,18 +1382,31 @@ publicPortalRouter.post('/portal/admission-login', async (req, res) => {
       matchedRows = cacheDb.prepare(sqSql).all(...(scopedSchool ? [scopedSchool.id, cleanAdm] : [cleanAdm])) as any[];
     }
 
-    if (matchedRows.length === 0) {
-      return res.status(401).json({
-        error: 'ADMISSION_NUMBER_NOT_FOUND',
-        message: scopedSchool
-          ? `No student with admission number "${cleanAdm}" was found at ${scopedSchool.name}.`
-          : `No active student record matched admission number "${cleanAdm}". Check the number with your school administrator.`,
-      });
+    const clientIp = req.ip || (req.headers['x-forwarded-for'] as string) || '127.0.0.1';
+
+    // Strictly verify First Name + Surname BEFORE revealing school matches or PIN prompts
+    const verifiedRows = matchedRows.filter((r) => verifyStudentIdentityName(r, cleanFirst, cleanLast));
+
+    if (verifiedRows.length === 0) {
+      recordAdmFailure(lockoutKey);
+      if (matchedRows.length > 0) {
+        logAudit({
+          actorId: 'anonymous',
+          actorEmail: 'public-portal',
+          schoolId: String(matchedRows[0].school_id),
+          action: 'PORTAL_LOGIN_NAME_MISMATCH',
+          entity: portalType,
+          entityId: String(matchedRows[0].id),
+          ipAddress: clientIp,
+          metadata: { admissionNumber: cleanAdm, portalType },
+        });
+      }
+      return genericInvalidResponse();
     }
 
     // Deduplicate by school_id and check cross-school ambiguity if school wasn't explicitly picked
     const distinctSchoolsMap = new Map<string, any>();
-    for (const r of matchedRows) {
+    for (const r of verifiedRows) {
       if (!distinctSchoolsMap.has(r.school_id)) {
         distinctSchoolsMap.set(r.school_id, r);
       }
@@ -1276,7 +1415,7 @@ publicPortalRouter.post('/portal/admission-login', async (req, res) => {
     if (distinctSchoolsMap.size > 1 && !scopedSchool) {
       return res.status(409).json({
         error: 'AMBIGUOUS_ADMISSION_NUMBER',
-        message: 'Multiple schools share this admission number. Please tap your school below to sign in.',
+        message: 'Multiple schools match this admission number and name. Please tap your school below to sign in.',
         schools: Array.from(distinctSchoolsMap.values()).map((r) => ({
           id: r.school_id,
           name: r.school_name,
@@ -1289,7 +1428,7 @@ publicPortalRouter.post('/portal/admission-login', async (req, res) => {
       });
     }
 
-    const stu = matchedRows[0];
+    const stu = verifiedRows[0];
     const targetSchoolId = String(stu.school_id);
     const school = scopedSchool || {
       id: targetSchoolId,
@@ -1313,6 +1452,38 @@ publicPortalRouter.post('/portal/admission-login', async (req, res) => {
         message: `Portal access is currently unavailable because this student record is marked ${stStatus}. Contact your school administrator.`,
       });
     }
+
+    // Enforce Personal Secret Portal PIN whenever configured on this student record
+    // (enforced for both STUDENT and PARENT quick portal sign-in to prevent tab-switch bypass)
+    if (stu.portal_pin_hash && stu.portal_pin_salt) {
+      if (!cleanPin) {
+        return res.status(401).json({
+          error: 'PORTAL_PIN_REQUIRED',
+          pinRequired: true,
+          message: 'This student portal is protected by a Personal Portal PIN. Enter the 4–8 digit PIN to continue.',
+        });
+      }
+      if (!verifyPassword(cleanPin, String(stu.portal_pin_hash), String(stu.portal_pin_salt))) {
+        recordAdmFailure(lockoutKey);
+        logAudit({
+          actorId: 'anonymous',
+          actorEmail: 'public-portal',
+          schoolId: targetSchoolId,
+          action: 'PORTAL_LOGIN_INVALID_PIN',
+          entity: portalType,
+          entityId: String(stu.id),
+          ipAddress: clientIp,
+          metadata: { admissionNumber: stu.admission_number, portalType },
+        });
+        return res.status(401).json({
+          error: 'INVALID_PORTAL_PIN',
+          pinRequired: true,
+          message: 'Incorrect Personal Portal PIN. Try again or ask your school administrator to reset it.',
+        });
+      }
+    }
+
+    clearAdmFailure(lockoutKey);
 
     // Ensure school row exists in SQLite cache so FK inserts into user_roles/sessions succeed
     try {
@@ -1640,7 +1811,6 @@ publicPortalRouter.post('/portal/admission-login', async (req, res) => {
         .run('ur_' + crypto.randomUUID().slice(0, 12), portalUser.id, targetSchoolId, targetRoleId);
     } catch {}
 
-    const clientIp = req.ip || (req.headers['x-forwarded-for'] as string) || '127.0.0.1';
     const token = await createSessionAsync(portalUser.id, targetSchoolId, clientIp, req.headers['user-agent']);
 
     let roles: any[] = [];

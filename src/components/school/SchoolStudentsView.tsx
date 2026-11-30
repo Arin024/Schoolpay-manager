@@ -95,6 +95,9 @@ export const SchoolStudentsView: React.FC<SchoolStudentsViewProps> = ({
   const [studentLoginError, setStudentLoginError] = useState<string | null>(null);
   const [studentStatusMsg, setStudentStatusMsg] = useState<string | null>(null);
   const [assigningAdmissions, setAssigningAdmissions] = useState(false);
+  const [resettingPinId, setResettingPinId] = useState<string | null>(null);
+  const [confirmResetPinId, setConfirmResetPinId] = useState<string | null>(null);
+  const [pinResetNotice, setPinResetNotice] = useState<string | null>(null);
 
   const [acadStudent, setAcadStudent] = useState<Student | null>(null);
   const [acadData, setAcadData] = useState<any | null>(null);
@@ -1801,10 +1804,83 @@ export const SchoolStudentsView: React.FC<SchoolStudentsViewProps> = ({
                 </div>
               )}
 
+              {/* Student Portal Security & PIN Reset */}
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="font-bold text-slate-900">Student Portal Security</p>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      {selectedStudent.has_portal_pin
+                        ? 'Protected by Admission No. + First & Last Name + Personal Secret PIN.'
+                        : 'Protected by Admission No. + First & Last Name (no Personal PIN set yet).'}
+                    </p>
+                  </div>
+                  {!readOnly && selectedStudent.has_portal_pin && confirmResetPinId !== selectedStudent.id && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmResetPinId(selectedStudent.id);
+                        setPinResetNotice(null);
+                      }}
+                      className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 rounded-lg font-bold cursor-pointer whitespace-nowrap"
+                    >
+                      Reset Portal PIN
+                    </button>
+                  )}
+                </div>
+                {!readOnly && confirmResetPinId === selectedStudent.id && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200">
+                    <span className="text-[11px] font-semibold text-amber-900">
+                      Clear this student&apos;s forgotten Personal Portal PIN?
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={resettingPinId === selectedStudent.id}
+                        onClick={async () => {
+                          setResettingPinId(selectedStudent.id);
+                          setPinResetNotice(null);
+                          try {
+                            const res = await api.resetStudentPortalPin(selectedStudent.id);
+                            setPinResetNotice(res.message || 'Portal PIN reset.');
+                            setConfirmResetPinId(null);
+                            setSelectedStudent((prev) => (prev ? { ...prev, has_portal_pin: false } : prev));
+                            setStudents((prev) =>
+                              prev.map((s) => (s.id === selectedStudent.id ? { ...s, has_portal_pin: false } : s))
+                            );
+                          } catch (err: any) {
+                            setPinResetNotice(err?.message || 'Failed to reset Portal PIN.');
+                          } finally {
+                            setResettingPinId(null);
+                          }
+                        }}
+                        className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        {resettingPinId === selectedStudent.id ? 'Resetting...' : 'Yes, Reset PIN'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmResetPinId(null)}
+                        className="px-2.5 py-1.5 bg-white border border-slate-300 text-slate-700 rounded-lg font-semibold cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {pinResetNotice && (
+                  <p className="text-[11px] font-semibold text-emerald-700 pt-1">{pinResetNotice}</p>
+                )}
+              </div>
+
               <div className="pt-3 border-t border-slate-200 flex justify-end">
                 <button
-                  onClick={() => setSelectedStudent(null)}
-                  className="px-4 py-2 bg-slate-900 text-white rounded-xl font-bold"
+                  onClick={() => {
+                    setSelectedStudent(null);
+                    setConfirmResetPinId(null);
+                    setPinResetNotice(null);
+                  }}
+                  className="px-4 py-2 bg-slate-900 text-white rounded-xl font-bold cursor-pointer"
                 >
                   Close Profile
                 </button>

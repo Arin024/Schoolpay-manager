@@ -69,10 +69,16 @@ export const LoginForm: React.FC<LoginFormProps> = ({
   // Sign In state
   const [email, setEmail] = useState('');
   const [identifier, setIdentifier] = useState('');
+  const [studentFirstName, setStudentFirstName] = useState('');
+  const [studentLastName, setStudentLastName] = useState('');
+  const [portalPin, setPortalPin] = useState('');
+  const [showPortalPin, setShowPortalPin] = useState(false);
+  const [pinRequiredPrompt, setPinRequiredPrompt] = useState(false);
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [staffUsePassword, setStaffUsePassword] = useState(false);
   const [parentUsePassword, setParentUsePassword] = useState(false);
+  const [studentUsePassword, setStudentUsePassword] = useState(false);
   const [ambiguousSchools, setAmbiguousSchools] = useState<PublicSchoolSummary[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -164,7 +170,8 @@ export const LoginForm: React.FC<LoginFormProps> = ({
 
   const isStaffCodeMode = signInMode === 'staff' && !staffUsePassword;
   const isAdmissionOnlyMode =
-    signInMode === 'student' || (signInMode === 'parent' && !parentUsePassword);
+    (signInMode === 'student' && !studentUsePassword) ||
+    (signInMode === 'parent' && !parentUsePassword);
 
   const performStaffCodeLogin = async (
     code: string,
@@ -202,16 +209,28 @@ export const LoginForm: React.FC<LoginFormProps> = ({
     schoolOverride?: PublicSchoolSummary | null
   ) => {
     const targetSchool = schoolOverride ?? selectedSchool;
+    if (!studentFirstName.trim() || !studentLastName.trim()) {
+      setError(
+        portalRole === 'PARENT'
+          ? "Enter your ward's First Name and Surname along with the Admission / Matric Number."
+          : 'Enter your First Name and Surname along with your Admission / Matric Number.'
+      );
+      return;
+    }
     setLoading(true);
     setError(null);
     try {
       await admissionLogin({
         admission_number: admNo.trim(),
+        first_name: studentFirstName.trim(),
+        last_name: studentLastName.trim(),
+        portal_pin: portalPin.trim() || undefined,
         portal_type: portalRole,
         school_id: targetSchool?.id,
         school_slug: targetSchool?.slug,
       });
       setAmbiguousSchools([]);
+      setPinRequiredPrompt(false);
       if (onSuccess) {
         onSuccess();
       }
@@ -219,9 +238,13 @@ export const LoginForm: React.FC<LoginFormProps> = ({
       if (err?.data?.error === 'AMBIGUOUS_ADMISSION_NUMBER' && Array.isArray(err?.data?.schools)) {
         setAmbiguousSchools(err.data.schools);
         setError(err.message || 'Multiple schools share this admission number. Tap your school below.');
+      } else if (err?.data?.pinRequired || err?.data?.error === 'PORTAL_PIN_REQUIRED' || err?.data?.error === 'INVALID_PORTAL_PIN') {
+        setAmbiguousSchools([]);
+        setPinRequiredPrompt(true);
+        setError(err?.message || 'Enter your Personal Portal PIN to unlock this student account.');
       } else {
         setAmbiguousSchools([]);
-        setError(err?.message || 'Unable to sign in with that admission number.');
+        setError(err?.message || 'Student details could not be verified. Check your Admission Number, First Name, and Surname.');
       }
     } finally {
       setLoading(false);
@@ -569,6 +592,7 @@ export const LoginForm: React.FC<LoginFormProps> = ({
                     onClick={() => {
                       setSignInRoleMode('parent');
                       setAmbiguousSchools([]);
+                      setPinRequiredPrompt(false);
                       setError(null);
                     }}
                     className={`py-2 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition cursor-pointer whitespace-nowrap ${
@@ -585,6 +609,7 @@ export const LoginForm: React.FC<LoginFormProps> = ({
                     onClick={() => {
                       setSignInRoleMode('student');
                       setAmbiguousSchools([]);
+                      setPinRequiredPrompt(false);
                       setError(null);
                     }}
                     className={`py-2 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition cursor-pointer whitespace-nowrap ${
@@ -740,17 +765,38 @@ export const LoginForm: React.FC<LoginFormProps> = ({
                       </div>
                     </div>
                   </>
-                ) : signInMode === 'parent' && !parentUsePassword ? (
+                ) : (signInMode === 'parent' && !parentUsePassword) || (signInMode === 'student' && !studentUsePassword) ? (
                   <div className="space-y-3">
-                    <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-900 flex items-start gap-2">
-                      <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                    <div
+                      className={`p-3 rounded-xl border text-[11px] flex items-start gap-2 ${
+                        signInMode === 'parent'
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                          : 'bg-teal-50 border-teal-200 text-teal-900'
+                      }`}
+                    >
+                      <ShieldCheck
+                        className={`w-4 h-4 shrink-0 mt-0.5 ${
+                          signInMode === 'parent' ? 'text-emerald-600' : 'text-teal-600'
+                        }`}
+                      />
                       <span>
-                        <strong>Read-only Parent / Sponsor Portal:</strong> Enter your ward&apos;s Admission or Matric Number to view results, transcripts/report cards, attendance, and fees — no password required.
+                        {signInMode === 'parent' ? (
+                          <>
+                            <strong>Identity-Verified Parent Portal:</strong> Enter your ward&apos;s Admission / Matric Number together with their <strong>First Name &amp; Surname</strong> to protect student privacy.
+                          </>
+                        ) : (
+                          <>
+                            <strong>Identity-Verified Student Portal:</strong> Enter your Admission / Matric Number together with your <strong>First Name &amp; Surname</strong> (plus your Personal PIN if you set one).
+                          </>
+                        )}
                       </span>
                     </div>
+
                     <div>
                       <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                        Student Admission / Matric Number
+                        {signInMode === 'parent'
+                          ? "Ward's Admission / Matric Number"
+                          : 'Student Admission / Matric Number'}
                       </label>
                       <div className="relative">
                         <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
@@ -770,22 +816,98 @@ export const LoginForm: React.FC<LoginFormProps> = ({
                         />
                       </div>
                     </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                          {signInMode === 'parent' ? "Ward's First Name" : 'First Name'}
+                        </label>
+                        <input
+                          type="text"
+                          value={studentFirstName}
+                          onChange={(e) => setStudentFirstName(e.target.value)}
+                          placeholder="e.g. Sofiat"
+                          required
+                          autoComplete="given-name"
+                          className="w-full px-3.5 py-2.5 text-sm bg-slate-50 focus:bg-white border border-slate-300 focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 rounded-xl transition"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                          {signInMode === 'parent' ? "Ward's Surname" : 'Surname (Last Name)'}
+                        </label>
+                        <input
+                          type="text"
+                          value={studentLastName}
+                          onChange={(e) => setStudentLastName(e.target.value)}
+                          placeholder="e.g. Abdulsalam"
+                          required
+                          autoComplete="family-name"
+                          className="w-full px-3.5 py-2.5 text-sm bg-slate-50 focus:bg-white border border-slate-300 focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 rounded-xl transition"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between mb-1.5">
+                        <label className="block text-xs font-semibold text-slate-700">
+                          Personal Portal PIN{' '}
+                          <span className={pinRequiredPrompt ? 'text-amber-700 font-bold' : 'text-slate-400 font-normal'}>
+                            {pinRequiredPrompt ? '(Required for this account)' : '(Optional unless set)'}
+                          </span>
+                        </label>
+                      </div>
+                      <div className="relative">
+                        <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
+                          <KeyRound className="w-4 h-4" />
+                        </div>
+                        <input
+                          type={showPortalPin ? 'text' : 'password'}
+                          inputMode="numeric"
+                          maxLength={8}
+                          value={portalPin}
+                          onChange={(e) => setPortalPin(e.target.value.replace(/\D/g, '').slice(0, 8))}
+                          placeholder={pinRequiredPrompt ? 'Enter 4–8 digit Personal PIN' : 'Leave blank if not set yet'}
+                          required={pinRequiredPrompt}
+                          autoComplete="off"
+                          className={`w-full pl-10 pr-10 py-2.5 text-sm font-mono bg-slate-50 focus:bg-white border rounded-xl transition ${
+                            pinRequiredPrompt
+                              ? 'border-amber-400 ring-1 ring-amber-300 focus:border-amber-500 focus:ring-amber-500'
+                              : 'border-slate-300 focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500'
+                          }`}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowPortalPin(!showPortalPin)}
+                          aria-label={showPortalPin ? 'Hide PIN' : 'Show PIN'}
+                          className="absolute inset-y-0 right-0 pr-3.5 flex items-center text-slate-400 hover:text-slate-600 cursor-pointer"
+                        >
+                          {showPortalPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                    </div>
                   </div>
-                ) : signInMode === 'parent' ? (
+                ) : (
                   <>
                     <div>
                       <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                        Parent Email or Registered Phone Number
+                        {signInMode === 'parent'
+                          ? 'Parent Email or Registered Phone Number'
+                          : 'Student Admission Number or Activated Email'}
                       </label>
                       <div className="relative">
                         <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
-                          <Phone className="w-4 h-4" />
+                          {signInMode === 'parent' ? <Phone className="w-4 h-4" /> : <GraduationCap className="w-4 h-4" />}
                         </div>
                         <input
                           type="text"
                           value={identifier}
                           onChange={(e) => setIdentifier(e.target.value)}
-                          placeholder="e.g. 08031234567 or parent@gmail.com"
+                          placeholder={
+                            signInMode === 'parent'
+                              ? 'e.g. 08031234567 or parent@gmail.com'
+                              : 'e.g. ADM-2025-001 or student@email.com'
+                          }
                           required
                           autoComplete="username"
                           className="w-full pl-10 pr-3.5 py-2.5 text-sm bg-slate-50 focus:bg-white border border-slate-300 focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 rounded-xl transition"
@@ -826,37 +948,6 @@ export const LoginForm: React.FC<LoginFormProps> = ({
                       </div>
                     </div>
                   </>
-                ) : (
-                  <div className="space-y-3">
-                    <div className="p-3 rounded-xl bg-teal-50 border border-teal-200 text-[11px] text-teal-900 flex items-start gap-2">
-                      <ShieldCheck className="w-4 h-4 text-teal-600 shrink-0 mt-0.5" />
-                      <span>
-                        <strong>Read-only Student Portal:</strong> Enter your school-issued Admission or Matric Number to view your results, transcripts/report cards, CBT exams, attendance, and timetable — no password required.
-                      </span>
-                    </div>
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                        Student Admission / Matric Number
-                      </label>
-                      <div className="relative">
-                        <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
-                          <GraduationCap className="w-4 h-4" />
-                        </div>
-                        <input
-                          type="text"
-                          value={identifier}
-                          onChange={(e) => {
-                            setIdentifier(e.target.value);
-                            if (ambiguousSchools.length > 0) setAmbiguousSchools([]);
-                          }}
-                          placeholder="e.g. ADM-2025-001 or CSC/2026/001"
-                          required
-                          autoComplete="off"
-                          className="w-full pl-10 pr-3.5 py-2.5 text-sm bg-slate-50 focus:bg-white border border-slate-300 focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 rounded-xl transition"
-                        />
-                      </div>
-                    </div>
-                  </div>
                 )}
 
                 <button
@@ -871,10 +962,10 @@ export const LoginForm: React.FC<LoginFormProps> = ({
                       <span>
                         {signInMode === 'staff' && !staffUsePassword
                           ? 'Open Staff Workspace'
-                          : signInMode === 'student'
-                          ? 'View Student Portal'
+                          : signInMode === 'student' && !studentUsePassword
+                          ? 'Verify & Open Student Portal'
                           : signInMode === 'parent' && !parentUsePassword
-                          ? 'View Parent Portal'
+                          ? 'Verify & Open Parent Portal'
                           : signInMode === 'admin'
                           ? 'Admin Sign In'
                           : 'Sign In'}
@@ -910,24 +1001,44 @@ export const LoginForm: React.FC<LoginFormProps> = ({
                     onClick={() => {
                       setParentUsePassword(!parentUsePassword);
                       setAmbiguousSchools([]);
+                      setPinRequiredPrompt(false);
                       setError(null);
                     }}
                     className="text-[11px] font-semibold text-slate-500 hover:text-emerald-700 underline cursor-pointer"
                   >
                     {parentUsePassword
-                      ? "Use Child's Admission Number Only (No Password)"
+                      ? "Use Ward's Admission Number + Name (Quick Portal)"
                       : 'Have a registered parent email/phone & password? Sign in with password'}
                   </button>
                 </div>
               )}
 
-              {signInMode === 'parent' && parentUsePassword && (
+              {signInMode === 'student' && (
+                <div className="mt-3 text-center">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStudentUsePassword(!studentUsePassword);
+                      setAmbiguousSchools([]);
+                      setPinRequiredPrompt(false);
+                      setError(null);
+                    }}
+                    className="text-[11px] font-semibold text-slate-500 hover:text-teal-700 underline cursor-pointer"
+                  >
+                    {studentUsePassword
+                      ? 'Use Admission Number + First & Last Name (Quick Portal)'
+                      : 'Have an activated student email & password? Sign in with password'}
+                  </button>
+                </div>
+              )}
+
+              {((signInMode === 'parent' && parentUsePassword) || (signInMode === 'student' && studentUsePassword)) && (
                 <div className="mt-3 p-3 rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-600 flex items-center justify-between gap-2">
                   <span>Need to link an activated email &amp; password?</span>
                   <button
                     type="button"
                     onClick={() => {
-                      setActivateMode('PARENT');
+                      setActivateMode(signInMode === 'student' ? 'STUDENT' : 'PARENT');
                       setMainTab('activate');
                       if (!selectedSchool) setSchoolSearchOpen(true);
                     }}

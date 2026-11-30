@@ -17,6 +17,9 @@ import { toNaira } from './financeUtils.ts';
 import { paymentService } from './paymentService.ts';
 import { compileSessionReportCard, compileTermReportCard } from './reportCardService.ts';
 import { compileCareerTranscript } from './progressionService.ts';
+import { generateSalt, hashPassword, verifyPassword } from './auth.ts';
+import { logAudit } from './audit.ts';
+import { cacheDb, getPgPool, queryPg } from './db.ts';
 
 export const portalRouter = Router();
 
@@ -119,11 +122,162 @@ async function fetchStudentPublishedScores(
   return dbAll(pgSql, sqSql, params);
 }
 
+async function hydrateFreshTermReportCard(
+  schoolId: string,
+  rc: any,
+  showClassPosition: boolean,
+  gradingScale: any[],
+  visibilityRole: 'PARENT' | 'STUDENT'
+) {
+  let breakdown = sanitizeBreakdownForPortal(rc.snapshot_json, rc, showClassPosition);
+  let mergedRc = { ...rc };
+
+  if (rc.academic_session_id && rc.term_id) {
+    const snapshotCount = Array.isArray(breakdown?.subjects) ? breakdown.subjects.length : 0;
+    const liveRow = await dbGet(
+      `SELECT COUNT(DISTINCT ss.subject_id) as cnt
+       FROM student_scores ss
+       JOIN examinations ex ON ss.examination_id = ex.id
+       WHERE ss.school_id = $1 AND ss.student_id = $2
+         AND ss.academic_session_id = $3 AND ss.term_id = $4
+         AND ss.status = 'PUBLISHED' AND ex.status = 'PUBLISHED'
+         AND (ex.is_deleted = 0 OR ex.is_deleted IS NULL)`,
+      `SELECT COUNT(DISTINCT ss.subject_id) as cnt
+       FROM student_scores ss
+       JOIN examinations ex ON ss.examination_id = ex.id
+       WHERE ss.school_id = ? AND ss.student_id = ?
+         AND ss.academic_session_id = ? AND ss.term_id = ?
+         AND ss.status = 'PUBLISHED' AND ex.status = 'PUBLISHED'
+         AND (ex.is_deleted = 0 OR ex.is_deleted IS NULL)`,
+      [schoolId, rc.student_id, rc.academic_session_id, rc.term_id]
+    );
+    const liveCount = Number(liveRow?.cnt || 0);
+    if (!breakdown || liveCount > snapshotCount) {
+      const fresh = await compileTermReportCard(schoolId, rc.student_id, rc.academic_session_id, rc.term_id, {
+        onlyPublished: true,
+        forceLive: true,
+        visibilityRole,
+      });
+      if (fresh?.reportCard?.breakdown) {
+        breakdown = fresh.reportCard.breakdown;
+        if (!showClassPosition) {
+          breakdown.showClassPosition = false;
+          breakdown.class_position = null;
+          breakdown.class_size = null;
+        }
+        mergedRc = {
+          ...mergedRc,
+          total_score: fresh.reportCard.total_score ?? mergedRc.total_score,
+          average_score: fresh.reportCard.average_score ?? mergedRc.average_score,
+          subjects_count: fresh.reportCard.subjects_count ?? mergedRc.subjects_count,
+          gpa: fresh.reportCard.gpa ?? mergedRc.gpa,
+          total_credit_units: fresh.reportCard.total_credit_units ?? mergedRc.total_credit_units,
+        };
+      }
+    }
+  }
+
+  return {
+    ...mergedRc,
+    report_type: 'TERM',
+    class_position: showClassPosition ? mergedRc.class_position : null,
+    class_size: showClassPosition ? mergedRc.class_size : null,
+    overall_grade: computeGrade(Number(mergedRc.average_score || 0), 100, gradingScale),
+    breakdown,
+  };
+}
+
+async function hydrateFreshSessionReportCard(
+  schoolId: string,
+  src: any,
+  showClassPosition: boolean,
+  gradingScale: any[],
+  visibilityRole: 'PARENT' | 'STUDENT'
+) {
+  let breakdown = sanitizeBreakdownForPortal(src.snapshot_json, src, showClassPosition);
+  let mergedSrc = { ...src };
+  let termAverages: any[] = [];
+  try {
+    termAverages = src.term_averages_json ? JSON.parse(src.term_averages_json) : [];
+  } catch {}
+
+  if (src.academic_session_id) {
+    const snapSubjects = Array.isArray(breakdown?.subjects) ? breakdown.subjects : [];
+    const snapshotSubjectCount = snapSubjects.length;
+    const snapshotPairCount = snapSubjects.reduce((acc: number, s: any) => {
+      const tsCount = s?.term_scores && typeof s.term_scores === 'object' ? Object.keys(s.term_scores).length : 0;
+      return acc + Math.max(tsCount, Number(s?.terms_sat || 0), 1);
+    }, 0);
+
+    const liveRow = await dbGet(
+      `SELECT COUNT(DISTINCT ss.subject_id) as sub_cnt,
+              COUNT(DISTINCT CONCAT(COALESCE(ss.term_id, ''), ':', ss.subject_id)) as pair_cnt
+       FROM student_scores ss
+       JOIN examinations ex ON ss.examination_id = ex.id
+       WHERE ss.school_id = $1 AND ss.student_id = $2
+         AND ss.academic_session_id = $3
+         AND ss.status = 'PUBLISHED' AND ex.status = 'PUBLISHED'
+         AND (ex.is_deleted = 0 OR ex.is_deleted IS NULL)`,
+      `SELECT COUNT(DISTINCT ss.subject_id) as sub_cnt,
+              COUNT(DISTINCT COALESCE(ss.term_id, '') || ':' || ss.subject_id) as pair_cnt
+       FROM student_scores ss
+       JOIN examinations ex ON ss.examination_id = ex.id
+       WHERE ss.school_id = ? AND ss.student_id = ?
+         AND ss.academic_session_id = ?
+         AND ss.status = 'PUBLISHED' AND ex.status = 'PUBLISHED'
+         AND (ex.is_deleted = 0 OR ex.is_deleted IS NULL)`,
+      [schoolId, src.student_id, src.academic_session_id]
+    );
+    const liveSubCount = Number(liveRow?.sub_cnt || 0);
+    const livePairCount = Number(liveRow?.pair_cnt || 0);
+
+    if (!breakdown || liveSubCount > snapshotSubjectCount || livePairCount > snapshotPairCount) {
+      const fresh = await compileSessionReportCard(schoolId, src.student_id, src.academic_session_id, {
+        onlyPublished: true,
+        forceLive: true,
+        visibilityRole,
+      });
+      if (fresh?.reportCard?.breakdown) {
+        breakdown = fresh.reportCard.breakdown;
+        if (!showClassPosition) {
+          breakdown.showClassPosition = false;
+          breakdown.class_position = null;
+          breakdown.class_size = null;
+        }
+        if (Array.isArray(fresh.reportCard.term_averages)) {
+          termAverages = fresh.reportCard.term_averages;
+        } else if (Array.isArray(breakdown.term_averages)) {
+          termAverages = breakdown.term_averages;
+        }
+        mergedSrc = {
+          ...mergedSrc,
+          total_score: fresh.reportCard.total_score ?? mergedSrc.total_score,
+          average_score: fresh.reportCard.average_score ?? mergedSrc.average_score,
+          subjects_count: fresh.reportCard.subjects_count ?? mergedSrc.subjects_count,
+          cgpa: fresh.reportCard.cgpa ?? mergedSrc.cgpa,
+          total_credit_units: fresh.reportCard.total_credit_units ?? mergedSrc.total_credit_units,
+        };
+      }
+    }
+  }
+
+  return {
+    ...mergedSrc,
+    report_type: 'SESSION',
+    term_averages: termAverages,
+    class_position: showClassPosition ? mergedSrc.class_position : null,
+    class_size: showClassPosition ? mergedSrc.class_size : null,
+    overall_grade: computeGrade(Number(mergedSrc.average_score || 0), 100, gradingScale),
+    breakdown,
+  };
+}
+
 async function fetchStudentPublishedReportCards(
   schoolId: string,
   studentId: string,
   showClassPosition: boolean,
-  gradingScale: any[]
+  gradingScale: any[],
+  visibilityRole: 'PARENT' | 'STUDENT' = 'STUDENT'
 ) {
   const rows = await dbAll(
     `SELECT rc.*, ses.name as session_name, t.name as term_name, c.name as class_name
@@ -143,24 +297,17 @@ async function fetchStudentPublishedReportCards(
     [schoolId, studentId]
   );
 
-  return rows.map((rc) => {
-    const breakdown = sanitizeBreakdownForPortal(rc.snapshot_json, rc, showClassPosition);
-    return {
-      ...rc,
-      report_type: 'TERM',
-      class_position: showClassPosition ? rc.class_position : null,
-      class_size: showClassPosition ? rc.class_size : null,
-      overall_grade: computeGrade(Number(rc.average_score || 0), 100, gradingScale),
-      breakdown,
-    };
-  });
+  return Promise.all(
+    rows.map((rc) => hydrateFreshTermReportCard(schoolId, rc, showClassPosition, gradingScale, visibilityRole))
+  );
 }
 
 async function fetchStudentPublishedSessionReportCards(
   schoolId: string,
   studentId: string,
   showClassPosition: boolean,
-  gradingScale: any[]
+  gradingScale: any[],
+  visibilityRole: 'PARENT' | 'STUDENT' = 'STUDENT'
 ) {
   const rows = await dbAll(
     `SELECT src.*, ses.name as session_name, c.name as class_name
@@ -178,22 +325,9 @@ async function fetchStudentPublishedSessionReportCards(
     [schoolId, studentId]
   );
 
-  return rows.map((src) => {
-    const breakdown = sanitizeBreakdownForPortal(src.snapshot_json, src, showClassPosition);
-    let termAverages = [];
-    try {
-      termAverages = src.term_averages_json ? JSON.parse(src.term_averages_json) : [];
-    } catch {}
-    return {
-      ...src,
-      report_type: 'SESSION',
-      term_averages: termAverages,
-      class_position: showClassPosition ? src.class_position : null,
-      class_size: showClassPosition ? src.class_size : null,
-      overall_grade: computeGrade(Number(src.average_score || 0), 100, gradingScale),
-      breakdown,
-    };
-  });
+  return Promise.all(
+    rows.map((src) => hydrateFreshSessionReportCard(schoolId, src, showClassPosition, gradingScale, visibilityRole))
+  );
 }
 
 async function fetchStudentPublishedAttendance(
@@ -717,17 +851,17 @@ portalRouter.get(
     }
 
     const settings = await getSchoolAcademicSettings(schoolId);
-    const breakdown = sanitizeBreakdownForPortal(rc.snapshot_json, rc, Boolean(settings.show_class_position));
+    const hydrated = await hydrateFreshTermReportCard(
+      schoolId,
+      rc,
+      Boolean(settings.show_class_position),
+      settings.grading_scale,
+      'PARENT'
+    );
 
     return res.json({
       success: true,
-      reportCard: {
-        ...rc,
-        report_type: 'TERM',
-        class_position: settings.show_class_position ? rc.class_position : null,
-        class_size: settings.show_class_position ? rc.class_size : null,
-        breakdown,
-      },
+      reportCard: hydrated,
     });
   }
 );
@@ -774,17 +908,17 @@ portalRouter.get(
     }
 
     const settings = await getSchoolAcademicSettings(schoolId);
-    const breakdown = sanitizeBreakdownForPortal(src.snapshot_json, src, Boolean(settings.show_class_position));
+    const hydrated = await hydrateFreshSessionReportCard(
+      schoolId,
+      src,
+      Boolean(settings.show_class_position),
+      settings.grading_scale,
+      'PARENT'
+    );
 
     return res.json({
       success: true,
-      reportCard: {
-        ...src,
-        report_type: 'SESSION',
-        class_position: settings.show_class_position ? src.class_position : null,
-        class_size: settings.show_class_position ? src.class_size : null,
-        breakdown,
-      },
+      reportCard: hydrated,
     });
   }
 );
@@ -1017,14 +1151,18 @@ portalRouter.get(
       ),
     ]);
 
+    const { portal_pin_hash, portal_pin_salt, ...safeStudent } = student;
+
     return res.json({
       success: true,
       school,
       settings,
       sessions,
       student: {
-        ...student,
+        ...safeStudent,
         class_name: student.class_display_name || student.class_name,
+        has_portal_pin: Boolean(portal_pin_hash && portal_pin_salt),
+        portal_pin_set_at: student.portal_pin_set_at || null,
       },
       results,
       termTrend: buildTermPerformanceTrend(results),
@@ -1090,17 +1228,17 @@ portalRouter.get(
     }
 
     const settings = await getSchoolAcademicSettings(schoolId);
-    const breakdown = sanitizeBreakdownForPortal(rc.snapshot_json, rc, Boolean(settings.show_class_position));
+    const hydrated = await hydrateFreshTermReportCard(
+      schoolId,
+      rc,
+      Boolean(settings.show_class_position),
+      settings.grading_scale,
+      'STUDENT'
+    );
 
     return res.json({
       success: true,
-      reportCard: {
-        ...rc,
-        report_type: 'TERM',
-        class_position: settings.show_class_position ? rc.class_position : null,
-        class_size: settings.show_class_position ? rc.class_size : null,
-        breakdown,
-      },
+      reportCard: hydrated,
     });
   }
 );
@@ -1147,17 +1285,144 @@ portalRouter.get(
     }
 
     const settings = await getSchoolAcademicSettings(schoolId);
-    const breakdown = sanitizeBreakdownForPortal(src.snapshot_json, src, Boolean(settings.show_class_position));
+    const hydrated = await hydrateFreshSessionReportCard(
+      schoolId,
+      src,
+      Boolean(settings.show_class_position),
+      settings.grading_scale,
+      'STUDENT'
+    );
 
     return res.json({
       success: true,
-      reportCard: {
-        ...src,
-        report_type: 'SESSION',
-        class_position: settings.show_class_position ? src.class_position : null,
-        class_size: settings.show_class_position ? src.class_size : null,
-        breakdown,
-      },
+      reportCard: hydrated,
+    });
+  }
+);
+
+// Student self-service Personal Secret Portal PIN (4–8 digits, server-hashed)
+portalRouter.post(
+  '/student/portal-pin',
+  requireAuth,
+  requireTenant,
+  requireRole(['STUDENT']),
+  async (req: AuthenticatedRequest, res) => {
+    const schoolId = req.targetSchoolId!;
+    const userId = req.user!.id;
+    const { pin, current_pin, action = 'SET' } = req.body || {};
+
+    const selfStudent = await dbGet(
+      `SELECT id, admission_number, portal_pin_hash, portal_pin_salt
+       FROM students
+       WHERE user_id = $1 AND school_id = $2 AND (is_deleted = 0 OR is_deleted IS NULL)
+       LIMIT 1`,
+      `SELECT id, admission_number, portal_pin_hash, portal_pin_salt
+       FROM students
+       WHERE user_id = ? AND school_id = ? AND (is_deleted = 0 OR is_deleted IS NULL)
+       LIMIT 1`,
+      [userId, schoolId]
+    );
+
+    if (!selfStudent) {
+      return res.status(404).json({
+        error: 'STUDENT_NOT_BOUND',
+        message: 'Your student profile could not be found.',
+      });
+    }
+
+    const hasExistingPin = Boolean(selfStudent.portal_pin_hash && selfStudent.portal_pin_salt);
+    if (hasExistingPin) {
+      const cleanCurrent = String(current_pin || '').trim();
+      if (!cleanCurrent || !verifyPassword(cleanCurrent, String(selfStudent.portal_pin_hash), String(selfStudent.portal_pin_salt))) {
+        return res.status(401).json({
+          error: 'INVALID_CURRENT_PIN',
+          message: 'Your current Personal Portal PIN is incorrect.',
+        });
+      }
+    }
+
+    const pool = getPgPool();
+    const clientIp = req.ip || (req.headers['x-forwarded-for'] as string) || '127.0.0.1';
+
+    if (String(action).toUpperCase() === 'REMOVE') {
+      if (pool) {
+        await queryPg(
+          `UPDATE students SET portal_pin_hash = NULL, portal_pin_salt = NULL, portal_pin_set_at = NULL, updated_at = CURRENT_TIMESTAMP
+           WHERE id = $1 AND school_id = $2`,
+          [selfStudent.id, schoolId]
+        );
+      }
+      try {
+        cacheDb
+          .prepare(
+            `UPDATE students SET portal_pin_hash = NULL, portal_pin_salt = NULL, portal_pin_set_at = NULL, updated_at = CURRENT_TIMESTAMP
+             WHERE id = ? AND school_id = ?`
+          )
+          .run(selfStudent.id, schoolId);
+      } catch {}
+
+      logAudit({
+        actorId: userId,
+        actorEmail: req.user?.email || 'student',
+        schoolId,
+        action: 'STUDENT_REMOVE_PORTAL_PIN',
+        entity: 'STUDENT',
+        entityId: selfStudent.id,
+        ipAddress: clientIp,
+      });
+
+      return res.json({
+        success: true,
+        has_portal_pin: false,
+        message: 'Personal Portal PIN removed. You can still sign in with your Admission Number, First Name, and Surname.',
+      });
+    }
+
+    const cleanPin = String(pin || '').trim();
+    if (!/^\d{4,8}$/.test(cleanPin)) {
+      return res.status(400).json({
+        error: 'INVALID_PIN_FORMAT',
+        message: 'Personal Portal PIN must be 4 to 8 digits (numbers only).',
+      });
+    }
+
+    const salt = generateSalt();
+    const pinHash = hashPassword(cleanPin, salt);
+    const nowIso = new Date().toISOString();
+
+    if (pool) {
+      await queryPg(
+        `UPDATE students SET portal_pin_hash = $1, portal_pin_salt = $2, portal_pin_set_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+         WHERE id = $3 AND school_id = $4`,
+        [pinHash, salt, selfStudent.id, schoolId]
+      );
+    }
+    try {
+      cacheDb
+        .prepare(
+          `UPDATE students SET portal_pin_hash = ?, portal_pin_salt = ?, portal_pin_set_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+           WHERE id = ? AND school_id = ?`
+        )
+        .run(pinHash, salt, selfStudent.id, schoolId);
+    } catch {}
+
+    logAudit({
+      actorId: userId,
+      actorEmail: req.user?.email || 'student',
+      schoolId,
+      action: hasExistingPin ? 'STUDENT_UPDATE_PORTAL_PIN' : 'STUDENT_SET_PORTAL_PIN',
+      entity: 'STUDENT',
+      entityId: selfStudent.id,
+      ipAddress: clientIp,
+    });
+
+    return res.json({
+      success: true,
+      has_portal_pin: true,
+      portal_pin_set_at: nowIso,
+      message: hasExistingPin
+        ? 'Personal Portal PIN updated successfully.'
+        : 'Personal Portal PIN enabled! Nobody can open your portal without your PIN.',
     });
   }
 );

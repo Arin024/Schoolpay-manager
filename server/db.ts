@@ -327,6 +327,9 @@ export async function initDatabase() {
             'ALTER TABLE parents ALTER COLUMN phone DROP NOT NULL',
             'ALTER TABLE students ALTER COLUMN admission_number DROP NOT NULL',
             'ALTER TABLE students ALTER COLUMN gender DROP NOT NULL',
+            'ALTER TABLE students ADD COLUMN IF NOT EXISTS portal_pin_hash TEXT',
+            'ALTER TABLE students ADD COLUMN IF NOT EXISTS portal_pin_salt TEXT',
+            'ALTER TABLE students ADD COLUMN IF NOT EXISTS portal_pin_set_at TIMESTAMPTZ',
             'ALTER TABLE staff ALTER COLUMN staff_number DROP NOT NULL',
             'ALTER TABLE staff ADD COLUMN IF NOT EXISTS user_id VARCHAR(64)',
             'ALTER TABLE staff ADD COLUMN IF NOT EXISTS is_deleted INTEGER DEFAULT 0',
@@ -740,6 +743,9 @@ function migrateStep2Columns() {
       profile_photo_url: "TEXT",
       emergency_contact: "TEXT",
       medical_notes: "TEXT",
+      portal_pin_hash: "TEXT",
+      portal_pin_salt: "TEXT",
+      portal_pin_set_at: "DATETIME",
       updated_at: "DATETIME DEFAULT CURRENT_TIMESTAMP",
     };
 

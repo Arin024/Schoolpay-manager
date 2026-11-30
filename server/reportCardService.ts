@@ -101,21 +101,41 @@ export async function compileTermReportCard(
     [schoolId, studentId, academicSessionId, termId]
   );
 
-  // If official published report card snapshot exists and live rebuild isn't forced
+  // If official published report card snapshot exists and live rebuild isn't forced,
+  // verify it isn't missing newly published courses/subjects added after the snapshot was saved!
   if (!options.forceLive && existingRc && existingRc.status === 'PUBLISHED' && existingRc.snapshot_json) {
     try {
       const parsedBreakdown = JSON.parse(existingRc.snapshot_json);
-      return {
-        source: 'OFFICIAL',
-        reportCard: {
-          ...existingRc,
-          report_type: 'TERM',
-          breakdown: {
+      const snapshotCount = Array.isArray(parsedBreakdown?.subjects) ? parsedBreakdown.subjects.length : 0;
+      const liveSubCountRow = await dbGet(
+        `SELECT COUNT(DISTINCT ss.subject_id) as cnt
+         FROM student_scores ss
+         JOIN examinations ex ON ss.examination_id = ex.id
+         WHERE ss.school_id = $1 AND ss.student_id = $2 AND ss.academic_session_id = $3 AND ss.term_id = $4
+           AND (ex.is_deleted = 0 OR ex.is_deleted IS NULL)
+           ${onlyPublished ? "AND ss.status = 'PUBLISHED' AND ex.status = 'PUBLISHED'" : ''}`,
+        `SELECT COUNT(DISTINCT ss.subject_id) as cnt
+         FROM student_scores ss
+         JOIN examinations ex ON ss.examination_id = ex.id
+         WHERE ss.school_id = ? AND ss.student_id = ? AND ss.academic_session_id = ? AND ss.term_id = ?
+           AND (ex.is_deleted = 0 OR ex.is_deleted IS NULL)
+           ${onlyPublished ? "AND ss.status = 'PUBLISHED' AND ex.status = 'PUBLISHED'" : ''}`,
+        [schoolId, studentId, academicSessionId, termId]
+      );
+      const liveCount = Number(liveSubCountRow?.cnt || 0);
+      if (liveCount <= snapshotCount) {
+        return {
+          source: 'OFFICIAL',
+          reportCard: {
+            ...existingRc,
             report_type: 'TERM',
-            ...parsedBreakdown,
+            breakdown: {
+              report_type: 'TERM',
+              ...parsedBreakdown,
+            },
           },
-        },
-      };
+        };
+      }
     } catch {}
   }
 
@@ -167,7 +187,9 @@ export async function compileTermReportCard(
     [termId]
   );
 
-  const examFilterId = options.examinationId || existingRc?.examination_id || null;
+  // Only scope to a specific examination if explicitly requested by caller;
+  // End-of-Term / End-of-Semester report cards MUST include all exams/batches uploaded in that term!
+  const examFilterId = options.examinationId || null;
   const pubScoreClause = onlyPublished ? `AND ss.status = 'PUBLISHED' AND ex.status = 'PUBLISHED'` : '';
 
   const rawScores = await dbAll(
@@ -584,17 +606,36 @@ export async function compileSessionReportCard(
   if (!options.forceLive && existingSrc && existingSrc.status === 'PUBLISHED' && existingSrc.snapshot_json) {
     try {
       const parsedBreakdown = JSON.parse(existingSrc.snapshot_json);
-      return {
-        source: 'OFFICIAL',
-        reportCard: {
-          ...existingSrc,
-          report_type: 'SESSION',
-          breakdown: {
+      const snapshotCount = Array.isArray(parsedBreakdown?.subjects) ? parsedBreakdown.subjects.length : 0;
+      const liveSessionSubCountRow = await dbGet(
+        `SELECT COUNT(DISTINCT ss.subject_id) as cnt
+         FROM student_scores ss
+         JOIN examinations ex ON ss.examination_id = ex.id
+         WHERE ss.school_id = $1 AND ss.student_id = $2 AND ss.academic_session_id = $3
+           AND (ex.is_deleted = 0 OR ex.is_deleted IS NULL)
+           ${onlyPublished ? "AND ss.status = 'PUBLISHED' AND ex.status = 'PUBLISHED'" : ''}`,
+        `SELECT COUNT(DISTINCT ss.subject_id) as cnt
+         FROM student_scores ss
+         JOIN examinations ex ON ss.examination_id = ex.id
+         WHERE ss.school_id = ? AND ss.student_id = ? AND ss.academic_session_id = ?
+           AND (ex.is_deleted = 0 OR ex.is_deleted IS NULL)
+           ${onlyPublished ? "AND ss.status = 'PUBLISHED' AND ex.status = 'PUBLISHED'" : ''}`,
+        [schoolId, studentId, academicSessionId]
+      );
+      const liveSessionCount = Number(liveSessionSubCountRow?.cnt || 0);
+      if (liveSessionCount <= snapshotCount) {
+        return {
+          source: 'OFFICIAL',
+          reportCard: {
+            ...existingSrc,
             report_type: 'SESSION',
-            ...parsedBreakdown,
+            breakdown: {
+              report_type: 'SESSION',
+              ...parsedBreakdown,
+            },
           },
-        },
-      };
+        };
+      }
     } catch {}
   }
 

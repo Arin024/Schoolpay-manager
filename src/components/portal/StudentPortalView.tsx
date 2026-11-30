@@ -18,6 +18,8 @@ import {
   Calendar,
   MonitorCheck,
   BookOpen,
+  ShieldCheck,
+  KeyRound,
 } from 'lucide-react';
 import { api } from '../../services/api.js';
 import { useAuth } from '../../context/AuthContext.js';
@@ -83,6 +85,16 @@ export const StudentPortalView: React.FC = () => {
   const [courseRegs, setCourseRegs] = useState<CourseRegistrationItem[]>([]);
   const [courseRegsTotalUnits, setCourseRegsTotalUnits] = useState(0);
   const [courseRegsLoading, setCourseRegsLoading] = useState(false);
+
+  // Personal Secret Portal PIN state
+  const [pinCurrent, setPinCurrent] = useState('');
+  const [pinNew, setPinNew] = useState('');
+  const [pinConfirm, setPinConfirm] = useState('');
+  const [pinSaving, setPinSaving] = useState(false);
+  const [pinMessage, setPinMessage] = useState<string | null>(null);
+  const [pinError, setPinError] = useState<string | null>(null);
+  const [pinRemoveConfirm, setPinRemoveConfirm] = useState(false);
+  const [dismissPinNotice, setDismissPinNotice] = useState(false);
 
   const loadDashboard = async (sessionId = selectedSessionId, termId = selectedTermId) => {
     setLoading(true);
@@ -156,6 +168,86 @@ export const StudentPortalView: React.FC = () => {
       setViewingRc(res.reportCard);
     } catch (err: any) {
       setReportGenError(err?.message || 'Failed to open full-session cumulative report card');
+    }
+  };
+
+  const handleSavePortalPin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPinError(null);
+    setPinMessage(null);
+    if (!/^\d{4,8}$/.test(pinNew.trim())) {
+      setPinError('Personal Portal PIN must be 4 to 8 digits (numbers only).');
+      return;
+    }
+    if (pinNew.trim() !== pinConfirm.trim()) {
+      setPinError('New PIN and confirmation PIN do not match.');
+      return;
+    }
+    setPinSaving(true);
+    try {
+      const res = await api.updateStudentPortalPin({
+        pin: pinNew.trim(),
+        current_pin: data?.student?.has_portal_pin ? pinCurrent.trim() : undefined,
+        action: 'SET',
+      });
+      setPinMessage(res.message || 'Personal Portal PIN saved.');
+      setPinCurrent('');
+      setPinNew('');
+      setPinConfirm('');
+      setPinRemoveConfirm(false);
+      setData((prev) =>
+        prev && prev.student
+          ? {
+              ...prev,
+              student: {
+                ...prev.student,
+                has_portal_pin: res.has_portal_pin,
+                portal_pin_set_at: res.portal_pin_set_at ?? new Date().toISOString(),
+              },
+            }
+          : prev
+      );
+    } catch (err: any) {
+      setPinError(err?.message || 'Failed to update Personal Portal PIN.');
+    } finally {
+      setPinSaving(false);
+    }
+  };
+
+  const handleRemovePortalPin = async () => {
+    setPinError(null);
+    setPinMessage(null);
+    if (!pinCurrent.trim()) {
+      setPinError('Enter your current PIN above before removing PIN protection.');
+      return;
+    }
+    setPinSaving(true);
+    try {
+      const res = await api.updateStudentPortalPin({
+        current_pin: pinCurrent.trim(),
+        action: 'REMOVE',
+      });
+      setPinMessage(res.message || 'Personal Portal PIN removed.');
+      setPinCurrent('');
+      setPinNew('');
+      setPinConfirm('');
+      setPinRemoveConfirm(false);
+      setData((prev) =>
+        prev && prev.student
+          ? {
+              ...prev,
+              student: {
+                ...prev.student,
+                has_portal_pin: false,
+                portal_pin_set_at: null,
+              },
+            }
+          : prev
+      );
+    } catch (err: any) {
+      setPinError(err?.message || 'Failed to remove Personal Portal PIN.');
+    } finally {
+      setPinSaving(false);
     }
   };
 
@@ -459,12 +551,163 @@ export const StudentPortalView: React.FC = () => {
               <p className="text-slate-600">State: {data.student.state || '—'}</p>
             </div>
           </div>
+
+          {/* Personal Secret Portal PIN Security */}
+          <div className="pt-5 border-t border-slate-200 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-start gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-emerald-50 border border-emerald-200 flex items-center justify-center text-emerald-700 shrink-0">
+                  <ShieldCheck className="w-4 h-4" />
+                </div>
+                <div>
+                  <h4 className="text-sm font-bold text-slate-900">Personal Portal PIN Security</h4>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Add a private 4–8 digit PIN so even classmates who know your name and admission number cannot open your results.
+                  </p>
+                </div>
+              </div>
+              <span
+                className={`text-[11px] font-bold px-2.5 py-1 rounded-lg border shrink-0 self-start ${
+                  data.student.has_portal_pin
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                    : 'bg-amber-50 text-amber-800 border-amber-200'
+                }`}
+              >
+                {data.student.has_portal_pin ? 'PIN Protected' : 'Not Set Yet'}
+              </span>
+            </div>
+
+            {pinMessage && (
+              <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-medium">
+                {pinMessage}
+              </div>
+            )}
+            {pinError && (
+              <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-medium">
+                {pinError}
+              </div>
+            )}
+
+            <form onSubmit={handleSavePortalPin} className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+              {data.student.has_portal_pin && (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Current PIN</label>
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={8}
+                    value={pinCurrent}
+                    onChange={(e) => setPinCurrent(e.target.value.replace(/\D/g, '').slice(0, 8))}
+                    placeholder="Current 4–8 digit PIN"
+                    required
+                    className="w-full px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:border-emerald-500"
+                  />
+                </div>
+              )}
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  {data.student.has_portal_pin ? 'New PIN (4–8 digits)' : 'Create PIN (4–8 digits)'}
+                </label>
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={8}
+                  value={pinNew}
+                  onChange={(e) => setPinNew(e.target.value.replace(/\D/g, '').slice(0, 8))}
+                  placeholder="e.g. 2468"
+                  required
+                  className="w-full px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:border-emerald-500"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Confirm PIN</label>
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={8}
+                  value={pinConfirm}
+                  onChange={(e) => setPinConfirm(e.target.value.replace(/\D/g, '').slice(0, 8))}
+                  placeholder="Re-enter PIN"
+                  required
+                  className="w-full px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:border-emerald-500"
+                />
+              </div>
+              <div className="sm:col-span-3 flex flex-wrap items-center gap-2 pt-1">
+                <button
+                  type="submit"
+                  disabled={pinSaving}
+                  className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <KeyRound className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>{pinSaving ? 'Saving...' : data.student.has_portal_pin ? 'Update Personal PIN' : 'Enable Personal PIN'}</span>
+                </button>
+                {data.student.has_portal_pin && !pinRemoveConfirm && (
+                  <button
+                    type="button"
+                    onClick={() => setPinRemoveConfirm(true)}
+                    className="px-3.5 py-2 bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 rounded-xl text-xs font-semibold cursor-pointer"
+                  >
+                    Remove PIN
+                  </button>
+                )}
+                {data.student.has_portal_pin && pinRemoveConfirm && (
+                  <div className="inline-flex items-center gap-2 text-xs">
+                    <span className="text-rose-700 font-semibold">Confirm remove PIN?</span>
+                    <button
+                      type="button"
+                      disabled={pinSaving}
+                      onClick={handleRemovePortalPin}
+                      className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg font-bold cursor-pointer disabled:opacity-50"
+                    >
+                      Yes, Remove
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPinRemoveConfirm(false)}
+                      className="px-3 py-1.5 bg-slate-100 text-slate-700 rounded-lg font-semibold cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
+              </div>
+            </form>
+          </div>
         </div>
       )}
 
       {/* OVERVIEW */}
       {tab === 'overview' && (
         <div className="space-y-6">
+          {!data.student.has_portal_pin && !dismissPinNotice && (
+            <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5 text-xs text-amber-950">
+                <ShieldCheck className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-bold">Protect your results with a Personal Portal PIN</p>
+                  <p className="text-amber-800 mt-0.5">
+                    Set a private 4–8 digit PIN so nobody else who knows your name and admission number can view your portal.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setTab('profile')}
+                  className="px-3.5 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-bold cursor-pointer whitespace-nowrap"
+                >
+                  Set PIN Now
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDismissPinNotice(true)}
+                  className="px-2.5 py-1.5 text-xs font-semibold text-amber-800 hover:text-amber-950 cursor-pointer"
+                >
+                  Later
+                </button>
+              </div>
+            </div>
+          )}
           <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
             <div className="bg-white rounded-2xl border border-slate-200 p-4">
               <p className="text-xs text-slate-500">Published Score Avg</p>
@@ -634,7 +877,12 @@ export const StudentPortalView: React.FC = () => {
           </form>
 
           <div className="bg-white rounded-2xl border border-slate-200 p-6 space-y-4">
-            <h3 className="text-sm font-bold text-slate-900">Published Examination Results</h3>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-bold text-slate-900">Published Examination Results</h3>
+              <span className="text-xs font-semibold text-slate-600 tabular-nums">
+                {data.results.length} published {isTertiary ? 'course' : 'subject'} result{data.results.length === 1 ? '' : 's'}
+              </span>
+            </div>
             {data.results.length === 0 ? (
               <p className="py-10 text-center text-xs text-slate-400">No published examination scores yet.</p>
             ) : (
@@ -642,8 +890,8 @@ export const StudentPortalView: React.FC = () => {
                 <table className="w-full text-left text-xs">
                   <thead>
                     <tr className="border-b border-slate-200 text-slate-500 bg-slate-50/70">
-                      <th className="py-2.5 px-3">Examination</th>
-                      <th className="py-2.5 px-3">Subject</th>
+                      <th className="py-2.5 px-3">Session · {instLabels.cycle}</th>
+                      <th className="py-2.5 px-3">{instLabels.subject}</th>
                       <th className="py-2.5 px-3 text-right">CA</th>
                       <th className="py-2.5 px-3 text-right">Exam</th>
                       <th className="py-2.5 px-3 text-right">Total</th>
@@ -654,8 +902,17 @@ export const StudentPortalView: React.FC = () => {
                   <tbody className="divide-y divide-slate-100">
                     {data.results.map((r) => (
                       <tr key={r.id}>
-                        <td className="py-2.5 px-3 text-slate-700">{r.exam_title}</td>
-                        <td className="py-2.5 px-3 font-semibold text-slate-900">{r.subject_name}</td>
+                        <td className="py-2.5 px-3 text-slate-700 whitespace-nowrap">
+                          <span className="font-semibold text-slate-900">{r.session_name || '—'}</span>
+                          {r.term_name ? <span className="text-slate-500"> · {r.term_name}</span> : null}
+                          <div className="text-[10px] text-slate-400">{r.exam_title}</div>
+                        </td>
+                        <td className="py-2.5 px-3 font-semibold text-slate-900">
+                          {r.subject_code ? (
+                            <span className="font-mono text-[11px] text-emerald-700 mr-1.5">{r.subject_code}</span>
+                          ) : null}
+                          <span>{r.subject_name}</span>
+                        </td>
                         <td className="py-2.5 px-3 text-right tabular-nums">{r.ca_score ?? '—'}</td>
                         <td className="py-2.5 px-3 text-right tabular-nums">{r.exam_score ?? '—'}</td>
                         <td className="py-2.5 px-3 text-right font-bold tabular-nums">{r.total_score ?? '—'}</td>

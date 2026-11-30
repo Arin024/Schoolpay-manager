@@ -445,6 +445,9 @@ export const api = {
 
   async admissionLogin(credentials: {
     admission_number: string;
+    first_name: string;
+    last_name: string;
+    portal_pin?: string;
     portal_type: 'STUDENT' | 'PARENT';
     school_id?: string;
     school_slug?: string;
@@ -2913,6 +2916,25 @@ export const api = {
     });
   },
 
+  async resetStudentPortalPin(studentId: string): Promise<{ success: boolean; message: string }> {
+    return safeFetch(`${API_BASE}/school/students/${studentId}/reset-portal-pin`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+    });
+  },
+
+  async updateStudentPortalPin(data: {
+    pin?: string;
+    current_pin?: string;
+    action?: 'SET' | 'REMOVE';
+  }): Promise<{ success: boolean; has_portal_pin: boolean; portal_pin_set_at?: string | null; message: string }> {
+    return safeFetch(`${API_BASE}/portal/student/portal-pin`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify(data),
+    });
+  },
+
   async bulkProvisionPortals(data: {
     target: 'STUDENTS' | 'PARENTS' | 'BOTH';
     custom_password?: string;
@@ -3904,6 +3926,7 @@ export const api = {
       rows_with_scores: number;
       rows_registration_only: number;
       unique_students: number;
+      unique_subjects?: number;
       current_year_rows?: number;
       previous_year_rows?: number;
       target_sessions?: string[];

@@ -120,6 +120,8 @@ export interface Student {
   created_at: string;
   updated_at?: string;
   user_id?: string | null;
+  has_portal_pin?: boolean;
+  portal_pin_set_at?: string | null;
   parents?: ParentWithRelationship[];
 }
 

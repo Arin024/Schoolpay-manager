@@ -2081,12 +2081,18 @@ apiRouter.get('/v1/school/students', requireAuth, requireTenant, requireRole(DIR
       const dataSql = `SELECT * FROM students WHERE ${whereClause} ${orderClause} LIMIT $${pIdx} OFFSET $${pIdx + 1}`;
       const dataRes = await queryPg(dataSql, [...params, limitNum, offset]);
 
+      const sanitizeStudentRow = (row: any) => {
+        if (!row) return row;
+        const { portal_pin_hash, portal_pin_salt, ...rest } = row;
+        return { ...rest, has_portal_pin: Boolean(portal_pin_hash && portal_pin_salt) };
+      };
+
       return res.json({
         success: true,
         count: total,
         page: pageNum,
         totalPages: Math.ceil(total / limitNum) || 1,
-        students: dataRes.rows,
+        students: dataRes.rows.map(sanitizeStudentRow),
       });
     } catch (e: any) {
       console.warn('[Students GET PG Notice]', e.message);
@@ -2146,7 +2152,10 @@ apiRouter.get('/v1/school/students', requireAuth, requireTenant, requireRole(DIR
   sql += ' LIMIT ? OFFSET ?';
   params.push(limitNum, offset);
 
-  const students = cacheDb.prepare(sql).all(...params);
+  const students = (cacheDb.prepare(sql).all(...params) as any[]).map((row) => {
+    const { portal_pin_hash, portal_pin_salt, ...rest } = row;
+    return { ...rest, has_portal_pin: Boolean(portal_pin_hash && portal_pin_salt) };
+  });
 
   return res.json({
     success: true,
@@ -2210,10 +2219,13 @@ apiRouter.get('/v1/school/students/:id', requireAuth, requireTenant, async (req:
     return res.status(404).json({ error: 'NOT_FOUND', message: 'Student record not found in your school.' });
   }
 
+  const { portal_pin_hash, portal_pin_salt, ...safeStudent } = student;
+
   return res.json({
     success: true,
     student: {
-      ...student,
+      ...safeStudent,
+      has_portal_pin: Boolean(portal_pin_hash && portal_pin_salt),
       parents,
     },
   });
@@ -6586,6 +6598,58 @@ apiRouter.put(
     });
 
     return res.json({ success: true, message: 'Verified child links updated.', student_ids: verifiedIds });
+  }
+);
+
+// POST /api/v1/school/students/:id/reset-portal-pin (Admin-only reset of student Personal Portal PIN)
+apiRouter.post(
+  '/v1/school/students/:id/reset-portal-pin',
+  requireAuth,
+  requireTenant,
+  requireRole(ADMIN_ONLY_ROLES),
+  async (req: AuthenticatedRequest, res) => {
+    const schoolId = req.targetSchoolId!;
+    const { id: studentId } = req.params;
+    const pool = getPgPool();
+
+    const stu = pool
+      ? (await queryPg('SELECT id, full_name, admission_number FROM students WHERE id = $1 AND school_id = $2 AND (is_deleted = 0 OR is_deleted IS NULL)', [studentId, schoolId])).rows[0]
+      : (cacheDb.prepare('SELECT id, full_name, admission_number FROM students WHERE id = ? AND school_id = ? AND (is_deleted = 0 OR is_deleted IS NULL)').get(studentId, schoolId) as any);
+
+    if (!stu) {
+      return res.status(404).json({ error: 'NOT_FOUND', message: 'Student not found in your school.' });
+    }
+
+    if (pool) {
+      await queryPg(
+        `UPDATE students SET portal_pin_hash = NULL, portal_pin_salt = NULL, portal_pin_set_at = NULL, updated_at = CURRENT_TIMESTAMP
+         WHERE id = $1 AND school_id = $2`,
+        [studentId, schoolId]
+      );
+    }
+    try {
+      cacheDb
+        .prepare(
+          `UPDATE students SET portal_pin_hash = NULL, portal_pin_salt = NULL, portal_pin_set_at = NULL, updated_at = CURRENT_TIMESTAMP
+           WHERE id = ? AND school_id = ?`
+        )
+        .run(studentId, schoolId);
+    } catch {}
+
+    logAudit({
+      actorId: req.user!.id,
+      actorEmail: req.user!.email,
+      schoolId,
+      action: 'ADMIN_RESET_STUDENT_PORTAL_PIN',
+      entity: 'STUDENT',
+      entityId: studentId,
+      metadata: { admissionNumber: stu.admission_number, studentName: stu.full_name },
+    });
+
+    return res.json({
+      success: true,
+      message: `Portal PIN cleared for ${stu.full_name || stu.admission_number}. The student can now sign in with Admission Number + First Name + Surname and set a new PIN.`,
+    });
   }
 );
 

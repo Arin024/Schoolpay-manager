@@ -21,6 +21,9 @@ interface AuthContextType {
   login: (credentials: { email?: string; identifier?: string; password: string; schoolId?: string; schoolSlug?: string }) => Promise<void>;
   admissionLogin: (credentials: {
     admission_number: string;
+    first_name: string;
+    last_name: string;
+    portal_pin?: string;
     portal_type: 'STUDENT' | 'PARENT';
     school_id?: string;
     school_slug?: string;
@@ -187,6 +190,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const admissionLogin = async (credentials: {
     admission_number: string;
+    first_name: string;
+    last_name: string;
+    portal_pin?: string;
     portal_type: 'STUDENT' | 'PARENT';
     school_id?: string;
     school_slug?: string;

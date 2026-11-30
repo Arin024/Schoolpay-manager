@@ -456,7 +456,8 @@ export const HistoricalBacklogImportModal: React.FC<HistoricalBacklogImportModal
     setRows(mapped);
     setMatrixNotice(
       `Parsed ${mapped.length} score entries across ${result.studentRowsCount} ${learnerLabel.toLowerCase()}(s) and ${result.detectedSubjects.length} ${subjectPlural.toLowerCase()} for ${batchSessionName} · ${batchTermName} (${batchClassName}).` +
-        (result.skippedSummaryCols.length > 0 ? ` Skipped summary columns: ${result.skippedSummaryCols.join(', ')}.` : '')
+        (result.skippedSummaryCols.length > 0 ? ` Skipped summary columns: ${result.skippedSummaryCols.join(', ')}.` : '') +
+        ((result.skippedCellsCount || 0) > 0 ? ` Skipped ${result.skippedCellsCount} non-numeric/absent cell(s).` : '')
     );
     setInputTab('BUILDER');
     setError(null);
@@ -1436,6 +1437,14 @@ export const HistoricalBacklogImportModal: React.FC<HistoricalBacklogImportModal
                     </span>
                     {' · '}
                     {previewData.summary.unique_students} {learnerLabel.toLowerCase()}(s)
+                    {typeof previewData.summary.unique_subjects === 'number' && (
+                      <>
+                        {' · '}
+                        <span className="font-semibold text-slate-900">
+                          {previewData.summary.unique_subjects} unique {subjectPlural.toLowerCase()}
+                        </span>
+                      </>
+                    )}
                     {' · '}
                     {previewData.summary.rows_with_scores} with scores
                   </div>
