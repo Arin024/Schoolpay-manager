@@ -20,7 +20,7 @@ import {
   type DifficultyLevelId,
   type EducationStageId,
 } from './cbtCurriculumEngine.ts';
-import { generateStandardCbtQuestions } from './cbtAiGenerator.ts';
+import { generateStandardCbtQuestions, isGeminiCbtConfigured } from './cbtAiGenerator.ts';
 
 export const openCbtRouter = wrapRouterAsync(Router());
 
@@ -266,6 +266,7 @@ openCbtRouter.get('/catalog', async (_req, res) => {
       sandbox_available: !bachsConfigured && allowSandbox,
       currency: 'NGN',
     },
+    ai_configured: isGeminiCbtConfigured(),
     stats: {
       total_exams: Number(statsRow?.total_exams || 0),
       completed_exams: Number(statsRow?.completed_exams || 0),
@@ -605,13 +606,18 @@ openCbtRouter.post('/exams/start', async (req, res) => {
 
   if (isFreeSample) {
     // Rate-limit free diagnostic samples to prevent AI quota abuse (max 3 per IP per 24 hours)
-    const sinceIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-    const recentRow = await dbGet(
-      `SELECT COUNT(*) as c FROM public_cbt_exams WHERE client_ip = $1 AND is_free_sample = 1 AND created_at >= $2`,
-      `SELECT COUNT(*) as c FROM public_cbt_exams WHERE client_ip = ? AND is_free_sample = 1 AND created_at >= ?`,
-      [clientIp, sinceIso]
-    );
-    if (Number(recentRow?.c || 0) >= 3) {
+    let recentFreeCount = 0;
+    try {
+      const recentRow = await dbGet(
+        `SELECT COUNT(*) as c FROM public_cbt_exams WHERE client_ip = $1 AND is_free_sample = 1 AND created_at >= (CURRENT_TIMESTAMP - INTERVAL '24 hours')`,
+        `SELECT COUNT(*) as c FROM public_cbt_exams WHERE client_ip = ? AND is_free_sample = 1 AND created_at >= datetime('now', '-24 hours')`,
+        [clientIp]
+      );
+      recentFreeCount = Number(recentRow?.c || 0);
+    } catch (rateErr: any) {
+      console.warn('[Open CBT Rate Limit Check Notice]', rateErr?.message);
+    }
+    if (recentFreeCount >= 3) {
       return res.status(429).json({
         error: 'FREE_SAMPLE_LIMIT_REACHED',
         message: 'You have used your 3 free diagnostic samples for today. Purchase an Open CBT Pass via Bachs.io for full 20–30 question exams and certificates.',
@@ -659,17 +665,30 @@ openCbtRouter.post('/exams/start', async (req, res) => {
   }
 
   // Generate fresh, curriculum-standard AI questions on the server
-  const generated = await generateStandardCbtQuestions({
-    subjectName,
-    classLabel: classLevel,
-    educationStage: stageSpec.id,
-    ageRange: stageSpec.ageRange,
-    curriculumStandard: stdSpec.id,
-    difficulty,
-    questionCount,
-    topicFocus,
-    marksPerQuestion: 1,
-  });
+  let generated;
+  try {
+    generated = await generateStandardCbtQuestions({
+      subjectName,
+      classLabel: classLevel,
+      educationStage: stageSpec.id,
+      ageRange: stageSpec.ageRange,
+      curriculumStandard: stdSpec.id,
+      difficulty,
+      questionCount,
+      topicFocus,
+      marksPerQuestion: 1,
+    });
+  } catch (aiErr: any) {
+    console.error('[Open CBT AI Error]', aiErr?.code || 'AI_ERROR', aiErr?.message || aiErr);
+    const status =
+      typeof aiErr?.status === 'number' && aiErr.status >= 400 && aiErr.status < 600
+        ? aiErr.status
+        : 502;
+    return res.status(status).json({
+      error: aiErr?.code || 'AI_GENERATION_FAILED',
+      message: aiErr?.message || 'Unable to generate curriculum-standard CBT questions right now. Please try again.',
+    });
+  }
 
   if (generated.questions.length === 0) {
     return res.status(502).json({

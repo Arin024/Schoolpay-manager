@@ -400,92 +400,31 @@ export async function initDatabase() {
             await Promise.allSettled(batch.map((stmt) => activePool.query(stmt)));
           }
 
-          // Execute idempotent 005_performance_parent_portal.sql migration on Neon PostgreSQL before hydration
-          const mig005Path = path.resolve(process.cwd(), 'migrations/005_performance_parent_portal.sql');
-          if (fs.existsSync(mig005Path)) {
-            const mig005Sql = fs.readFileSync(mig005Path, 'utf8');
-            await client.query(mig005Sql);
-            console.log('[Neon PostgreSQL] Verified/applied migration 005_performance_parent_portal.sql');
-          }
-
-          // Execute idempotent 006_session_report_cards.sql migration on Neon PostgreSQL before hydration
-          const mig006Path = path.resolve(process.cwd(), 'migrations/006_session_report_cards.sql');
-          if (fs.existsSync(mig006Path)) {
-            const mig006Sql = fs.readFileSync(mig006Path, 'utf8');
-            await client.query(mig006Sql);
-            console.log('[Neon PostgreSQL] Verified/applied migration 006_session_report_cards.sql');
-          }
-
-          // Execute idempotent 007_school_website_and_staff_workspace.sql migration on Neon PostgreSQL before hydration
-          const mig007Path = path.resolve(process.cwd(), 'migrations/007_school_website_and_staff_workspace.sql');
-          if (fs.existsSync(mig007Path)) {
-            const mig007Sql = fs.readFileSync(mig007Path, 'utf8');
-            await client.query(mig007Sql);
-            console.log('[Neon PostgreSQL] Verified/applied migration 007_school_website_and_staff_workspace.sql');
-          }
-
-          // Execute idempotent 008_cbt_examinations.sql migration on Neon PostgreSQL before hydration
-          const mig008Path = path.resolve(process.cwd(), 'migrations/008_cbt_examinations.sql');
-          if (fs.existsSync(mig008Path)) {
-            const mig008Sql = fs.readFileSync(mig008Path, 'utf8');
-            await client.query(mig008Sql);
-            console.log('[Neon PostgreSQL] Verified/applied migration 008_cbt_examinations.sql');
-          }
-
-          // Execute idempotent 009_higher_institution_support.sql migration on Neon PostgreSQL before hydration
-          const mig009Path = path.resolve(process.cwd(), 'migrations/009_higher_institution_support.sql');
-          if (fs.existsSync(mig009Path)) {
-            const mig009Sql = fs.readFileSync(mig009Path, 'utf8');
-            await client.query(mig009Sql);
-            console.log('[Neon PostgreSQL] Verified/applied migration 009_higher_institution_support.sql');
-          }
-
-          // Execute idempotent 010_student_progression_and_career_transcripts.sql migration on Neon PostgreSQL before hydration
-          const mig010Path = path.resolve(process.cwd(), 'migrations/010_student_progression_and_career_transcripts.sql');
-          if (fs.existsSync(mig010Path)) {
-            const mig010Sql = fs.readFileSync(mig010Path, 'utf8');
-            await client.query(mig010Sql);
-            console.log('[Neon PostgreSQL] Verified/applied migration 010_student_progression_and_career_transcripts.sql');
-          }
-
-          // Execute idempotent 011_course_registration_backlog_and_website_privacy.sql migration on Neon PostgreSQL
-          const mig011Path = path.resolve(process.cwd(), 'migrations/011_course_registration_backlog_and_website_privacy.sql');
-          if (fs.existsSync(mig011Path)) {
-            const mig011Sql = fs.readFileSync(mig011Path, 'utf8');
-            await client.query(mig011Sql);
-            console.log('[Neon PostgreSQL] Verified/applied migration 011_course_registration_backlog_and_website_privacy.sql');
-          }
-
-          // Execute idempotent 012_subjects_semester_and_constraint_fix.sql migration on Neon PostgreSQL
-          const mig012Path = path.resolve(process.cwd(), 'migrations/012_subjects_semester_and_constraint_fix.sql');
-          if (fs.existsSync(mig012Path)) {
-            const mig012Sql = fs.readFileSync(mig012Path, 'utf8');
-            await client.query(mig012Sql);
-            console.log('[Neon PostgreSQL] Verified/applied migration 012_subjects_semester_and_constraint_fix.sql');
-          }
-
-          // Execute idempotent 013_department_course_scope_and_exam_arm.sql migration on Neon PostgreSQL
-          const mig013Path = path.resolve(process.cwd(), 'migrations/013_department_course_scope_and_exam_arm.sql');
-          if (fs.existsSync(mig013Path)) {
-            const mig013Sql = fs.readFileSync(mig013Path, 'utf8');
-            await client.query(mig013Sql);
-            console.log('[Neon PostgreSQL] Verified/applied migration 013_department_course_scope_and_exam_arm.sql');
-          }
-
-          // Execute idempotent 014_flexible_subjects_code_scope.sql migration on Neon PostgreSQL
-          const mig014Path = path.resolve(process.cwd(), 'migrations/014_flexible_subjects_code_scope.sql');
-          if (fs.existsSync(mig014Path)) {
-            const mig014Sql = fs.readFileSync(mig014Path, 'utf8');
-            await client.query(mig014Sql);
-            console.log('[Neon PostgreSQL] Verified/applied migration 014_flexible_subjects_code_scope.sql');
-          }
-
-          // Execute idempotent 015_ai_cbt_rewards_and_open_cbt.sql migration on Neon PostgreSQL
-          const mig015Path = path.resolve(process.cwd(), 'migrations/015_ai_cbt_rewards_and_open_cbt.sql');
-          if (fs.existsSync(mig015Path)) {
-            const mig015Sql = fs.readFileSync(mig015Path, 'utf8');
-            await client.query(mig015Sql);
-            console.log('[Neon PostgreSQL] Verified/applied migration 015_ai_cbt_rewards_and_open_cbt.sql');
+          // Execute idempotent PostgreSQL migrations 005–015 with per-file isolation
+          // so a notice in any earlier migration can NEVER prevent later migrations (e.g. 015 CBT) from applying.
+          const pgMigrationFiles = [
+            'migrations/005_performance_parent_portal.sql',
+            'migrations/006_session_report_cards.sql',
+            'migrations/007_school_website_and_staff_workspace.sql',
+            'migrations/008_cbt_examinations.sql',
+            'migrations/009_higher_institution_support.sql',
+            'migrations/010_student_progression_and_career_transcripts.sql',
+            'migrations/011_course_registration_backlog_and_website_privacy.sql',
+            'migrations/012_subjects_semester_and_constraint_fix.sql',
+            'migrations/013_department_course_scope_and_exam_arm.sql',
+            'migrations/014_flexible_subjects_code_scope.sql',
+            'migrations/015_ai_cbt_rewards_and_open_cbt.sql',
+          ];
+          for (const relMigPath of pgMigrationFiles) {
+            const fullMigPath = path.resolve(process.cwd(), relMigPath);
+            if (!fs.existsSync(fullMigPath)) continue;
+            try {
+              const migSql = fs.readFileSync(fullMigPath, 'utf8');
+              await client.query(migSql);
+              console.log(`[Neon PostgreSQL] Verified/applied migration ${relMigPath}`);
+            } catch (migErr: any) {
+              console.warn(`[Neon PostgreSQL Migration Notice] ${relMigPath}:`, migErr?.message);
+            }
           }
         } finally {
           client.release();

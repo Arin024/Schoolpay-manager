@@ -14,11 +14,7 @@ ALTER TABLE subjects DROP CONSTRAINT IF EXISTS subjects_school_id_name_key;
 ALTER TABLE subjects ALTER COLUMN name TYPE VARCHAR(255);
 ALTER TABLE subjects ALTER COLUMN department TYPE VARCHAR(128);
 
--- 3. Active-only scoped uniqueness index (school + lowercase name + level + semester_tag)
---    Allows identical titles across distinct levels/semesters while preventing active dupes.
-CREATE UNIQUE INDEX IF NOT EXISTS idx_subjects_active_scope_unique
-  ON subjects (school_id, LOWER(name), COALESCE(class_id, ''), COALESCE(semester_tag, ''))
-  WHERE (is_deleted = 0 OR is_deleted IS NULL);
+-- 3. Active-scope unique index is defined in migration 014 (including code + department).
 
 -- 4. Fast lookup index for Level x Semester course filtering
 CREATE INDEX IF NOT EXISTS idx_subjects_school_class_sem

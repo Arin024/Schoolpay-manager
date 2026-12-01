@@ -3185,7 +3185,12 @@ cbtRouter.post(
         marksPerQuestion,
       });
     } catch (aiErr: any) {
-      return res.status(aiErr?.status || 502).json({
+      console.error('[School CBT AI Error]', aiErr?.code || 'AI_ERROR', aiErr?.message || aiErr);
+      const status =
+        typeof aiErr?.status === 'number' && aiErr.status >= 400 && aiErr.status < 600
+          ? aiErr.status
+          : 502;
+      return res.status(status).json({
         error: aiErr?.code || 'AI_GENERATION_FAILED',
         message: aiErr?.message || 'Unable to generate curriculum-standard CBT questions.',
       });
@@ -3383,7 +3388,12 @@ cbtRouter.post(
         excludeStems: existingQuestions.map((q: any) => String(q.question_text || '')),
       });
     } catch (aiErr: any) {
-      return res.status(aiErr?.status || 502).json({
+      console.error('[School CBT AI Error]', aiErr?.code || 'AI_ERROR', aiErr?.message || aiErr);
+      const status =
+        typeof aiErr?.status === 'number' && aiErr.status >= 400 && aiErr.status < 600
+          ? aiErr.status
+          : 502;
+      return res.status(status).json({
         error: aiErr?.code || 'AI_GENERATION_FAILED',
         message: aiErr?.message || 'Unable to generate AI questions.',
       });
@@ -3470,7 +3480,12 @@ cbtRouter.post(
         excludeStems: otherQs.map((q: any) => String(q.question_text || '')),
       });
     } catch (aiErr: any) {
-      return res.status(aiErr?.status || 502).json({
+      console.error('[School CBT AI Error]', aiErr?.code || 'AI_ERROR', aiErr?.message || aiErr);
+      const status =
+        typeof aiErr?.status === 'number' && aiErr.status >= 400 && aiErr.status < 600
+          ? aiErr.status
+          : 502;
+      return res.status(status).json({
         error: aiErr?.code || 'AI_GENERATION_FAILED',
         message: aiErr?.message || 'Unable to regenerate question.',
       });
