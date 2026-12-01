@@ -778,6 +778,7 @@ export const api = {
         students,
         auto_create_classes: options?.auto_create_classes ?? true,
       }),
+      timeoutMs: 120000,
     });
   },
 
@@ -1460,6 +1461,7 @@ export const api = {
       method: 'POST',
       headers: getAuthHeaders(),
       body: JSON.stringify(data),
+      timeoutMs: 120000,
     });
   },
 
@@ -3495,6 +3497,7 @@ export const api = {
       method: 'POST',
       headers: getAuthHeaders(),
       body: JSON.stringify(payload),
+      timeoutMs: 120000,
     });
   },
 
@@ -3762,6 +3765,7 @@ export const api = {
       method: 'POST',
       headers: getAuthHeaders(),
       body: JSON.stringify(payload),
+      timeoutMs: 120000,
     });
   },
 
@@ -3907,6 +3911,7 @@ export const api = {
       method: 'POST',
       headers: getAuthHeaders(),
       body: JSON.stringify(payload),
+      timeoutMs: 120000,
     });
   },
 
@@ -3960,6 +3965,7 @@ export const api = {
       method: 'POST',
       headers: getAuthHeaders(),
       body: JSON.stringify({ rows }),
+      timeoutMs: 120000,
     });
   },
 
@@ -3988,6 +3994,7 @@ export const api = {
       method: 'POST',
       headers: getAuthHeaders(),
       body: JSON.stringify(payload),
+      timeoutMs: 120000,
     });
   },
 

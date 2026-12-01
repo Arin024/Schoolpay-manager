@@ -1,48 +1,67 @@
 import { PWAUpdateNotification } from './components/common/PWAUpdateNotification.tsx';
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, lazy, Suspense } from 'react';
 import { AuthProvider, useAuth } from './context/AuthContext.js';
 import { api } from './services/api.js';
 import { Header } from './components/common/Header.js';
 import { Footer } from './components/common/Footer.js';
 import { LoginForm } from './components/auth/LoginForm.js';
-import { RegisterForm } from './components/auth/RegisterForm.js';
-import { ForgotPasswordModal } from './components/auth/ForgotPasswordModal.js';
-import { SecuritySettingsModal } from './components/auth/SecuritySettingsModal.js';
-import { SchoolStudentsView } from './components/school/SchoolStudentsView.js';
-import { SchoolDashboardOverview } from './components/school/SchoolDashboardOverview.js';
-import { SchoolClassesView } from './components/school/SchoolClassesView.js';
-import { SchoolParentsView } from './components/school/SchoolParentsView.js';
-import { SchoolStaffDirectoryView } from './components/school/SchoolStaffDirectoryView.js';
-import { SchoolAcademicSessionsView } from './components/school/SchoolAcademicSessionsView.js';
-import { SchoolFinanceView } from './components/school/SchoolFinanceView.js';
-import { SchoolProfileView } from './components/school/SchoolProfileView.js';
-import { SchoolSettingsView } from './components/school/SchoolSettingsView.js';
-import { SchoolUsersView } from './components/school/SchoolUsersView.js';
-import { SchoolAuditView } from './components/school/SchoolAuditView.js';
-import { SchoolSubscriptionView } from './components/school/SchoolSubscriptionView.js';
-import { SchoolRecycleBinView } from './components/school/SchoolRecycleBinView.js';
-import { SchoolProgressionView } from './components/school/SchoolProgressionView.js';
-import { SchoolPerformanceView } from './components/performance/SchoolPerformanceView.js';
-import { SchoolAttendanceView } from './components/performance/SchoolAttendanceView.js';
-import { SchoolBehaviourView } from './components/performance/SchoolBehaviourView.js';
-import { SchoolAnnouncementsView } from './components/performance/SchoolAnnouncementsView.js';
-import { ParentPortalView } from './components/portal/ParentPortalView.js';
-import { StudentPortalView } from './components/portal/StudentPortalView.js';
-import { TeacherPortalView } from './components/portal/TeacherPortalView.js';
-import { PublicSchoolWebsite } from './components/school/PublicSchoolWebsite.js';
-import { SchoolWebsiteManagerView } from './components/school/SchoolWebsiteManagerView.js';
-import { AdminStaffDeskView } from './components/school/AdminStaffDeskView.js';
-import { SchoolCBTManagerView } from './components/cbt/SchoolCBTManagerView.js';
-import { SuperAdminDashboard } from './components/admin/SuperAdminDashboard.js';
 import { OfflineIndicator } from './components/common/OfflineIndicator.js';
-import { NotFoundPage } from './components/common/NotFoundPage.js';
-import { ThankYouPage } from './components/common/ThankYouPage.js';
-import { PrivacyPolicyView } from './components/legal/PrivacyPolicyView.js';
-import { TermsAndConditionsView } from './components/legal/TermsAndConditionsView.js';
 import { CookieConsentBanner } from './components/common/CookieConsentBanner.js';
 import { StickyMobileCTA } from './components/common/StickyMobileCTA.js';
 import { updateSeo } from './services/seo.js';
 import { analytics } from './services/analytics.js';
+
+// Helper for cleanly code-splitting named React components while preserving strict prop types
+function lazyNamed<T extends Record<string, any>, K extends keyof T>(
+  loader: () => Promise<T>,
+  exportName: K
+): React.LazyExoticComponent<T[K]> {
+  return lazy(() => loader().then((m) => ({ default: m[exportName] }))) as React.LazyExoticComponent<T[K]>;
+}
+
+// Lazily loaded secondary auth/modal/legal views
+const RegisterForm = lazyNamed(() => import('./components/auth/RegisterForm.js'), 'RegisterForm');
+const ForgotPasswordModal = lazyNamed(() => import('./components/auth/ForgotPasswordModal.js'), 'ForgotPasswordModal');
+const SecuritySettingsModal = lazyNamed(() => import('./components/auth/SecuritySettingsModal.js'), 'SecuritySettingsModal');
+const NotFoundPage = lazyNamed(() => import('./components/common/NotFoundPage.js'), 'NotFoundPage');
+const ThankYouPage = lazyNamed(() => import('./components/common/ThankYouPage.js'), 'ThankYouPage');
+const PrivacyPolicyView = lazyNamed(() => import('./components/legal/PrivacyPolicyView.js'), 'PrivacyPolicyView');
+const TermsAndConditionsView = lazyNamed(() => import('./components/legal/TermsAndConditionsView.js'), 'TermsAndConditionsView');
+
+// Lazily loaded role-specific & school admin workspaces (loaded only when that role/tab is accessed)
+const SuperAdminDashboard = lazyNamed(() => import('./components/admin/SuperAdminDashboard.js'), 'SuperAdminDashboard');
+const ParentPortalView = lazyNamed(() => import('./components/portal/ParentPortalView.js'), 'ParentPortalView');
+const StudentPortalView = lazyNamed(() => import('./components/portal/StudentPortalView.js'), 'StudentPortalView');
+const TeacherPortalView = lazyNamed(() => import('./components/portal/TeacherPortalView.js'), 'TeacherPortalView');
+const PublicSchoolWebsite = lazyNamed(() => import('./components/school/PublicSchoolWebsite.js'), 'PublicSchoolWebsite');
+const SchoolDashboardOverview = lazyNamed(() => import('./components/school/SchoolDashboardOverview.js'), 'SchoolDashboardOverview');
+const SchoolStudentsView = lazyNamed(() => import('./components/school/SchoolStudentsView.js'), 'SchoolStudentsView');
+const SchoolClassesView = lazyNamed(() => import('./components/school/SchoolClassesView.js'), 'SchoolClassesView');
+const SchoolParentsView = lazyNamed(() => import('./components/school/SchoolParentsView.js'), 'SchoolParentsView');
+const SchoolStaffDirectoryView = lazyNamed(() => import('./components/school/SchoolStaffDirectoryView.js'), 'SchoolStaffDirectoryView');
+const SchoolAcademicSessionsView = lazyNamed(() => import('./components/school/SchoolAcademicSessionsView.js'), 'SchoolAcademicSessionsView');
+const SchoolFinanceView = lazyNamed(() => import('./components/school/SchoolFinanceView.js'), 'SchoolFinanceView');
+const SchoolProfileView = lazyNamed(() => import('./components/school/SchoolProfileView.js'), 'SchoolProfileView');
+const SchoolSettingsView = lazyNamed(() => import('./components/school/SchoolSettingsView.js'), 'SchoolSettingsView');
+const SchoolUsersView = lazyNamed(() => import('./components/school/SchoolUsersView.js'), 'SchoolUsersView');
+const SchoolAuditView = lazyNamed(() => import('./components/school/SchoolAuditView.js'), 'SchoolAuditView');
+const SchoolSubscriptionView = lazyNamed(() => import('./components/school/SchoolSubscriptionView.js'), 'SchoolSubscriptionView');
+const SchoolRecycleBinView = lazyNamed(() => import('./components/school/SchoolRecycleBinView.js'), 'SchoolRecycleBinView');
+const SchoolProgressionView = lazyNamed(() => import('./components/school/SchoolProgressionView.js'), 'SchoolProgressionView');
+const SchoolPerformanceView = lazyNamed(() => import('./components/performance/SchoolPerformanceView.js'), 'SchoolPerformanceView');
+const SchoolAttendanceView = lazyNamed(() => import('./components/performance/SchoolAttendanceView.js'), 'SchoolAttendanceView');
+const SchoolBehaviourView = lazyNamed(() => import('./components/performance/SchoolBehaviourView.js'), 'SchoolBehaviourView');
+const SchoolAnnouncementsView = lazyNamed(() => import('./components/performance/SchoolAnnouncementsView.js'), 'SchoolAnnouncementsView');
+const SchoolWebsiteManagerView = lazyNamed(() => import('./components/school/SchoolWebsiteManagerView.js'), 'SchoolWebsiteManagerView');
+const AdminStaffDeskView = lazyNamed(() => import('./components/school/AdminStaffDeskView.js'), 'AdminStaffDeskView');
+const SchoolCBTManagerView = lazyNamed(() => import('./components/cbt/SchoolCBTManagerView.js'), 'SchoolCBTManagerView');
+
+const ViewLoadingFallback: React.FC = () => (
+  <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-8 flex flex-col items-center justify-center gap-3 min-h-[220px]">
+    <div className="w-8 h-8 rounded-full border-2 border-emerald-200 border-t-emerald-600 animate-spin" />
+    <p className="text-xs font-semibold text-slate-500">Loading workspace...</p>
+  </div>
+);
 import {
   Building2,
   Sliders,
@@ -610,6 +629,7 @@ const AppContent: React.FC = () => {
       />
 
       <main className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 lg:px-8 py-4 sm:py-8 min-w-0">
+        <Suspense fallback={<ViewLoadingFallback />}>
         {/* VIEW ROUTER */}
         {activeView === 'privacy' ? (
           <PrivacyPolicyView onBack={() => navigateTo(user ? 'school' : 'login')} />
@@ -1511,23 +1531,31 @@ const AppContent: React.FC = () => {
             )}
           </div>
         )}
+        </Suspense>
       </main>
 
-      {/* Global Modals */}
+      {/* Global Modals (loaded lazily only when opened) */}
+      {isForgotModalOpen && (
+        <Suspense fallback={null}>
+          <ForgotPasswordModal
+            isOpen={isForgotModalOpen}
+            initialTicket={recoveryTicketFromUrl}
+            onClose={() => {
+              setIsForgotModalOpen(false);
+              setRecoveryTicketFromUrl('');
+            }}
+          />
+        </Suspense>
+      )}
 
-      <ForgotPasswordModal
-        isOpen={isForgotModalOpen}
-        initialTicket={recoveryTicketFromUrl}
-        onClose={() => {
-          setIsForgotModalOpen(false);
-          setRecoveryTicketFromUrl('');
-        }}
-      />
-
-      <SecuritySettingsModal
-        isOpen={isSecurityModalOpen}
-        onClose={() => setIsSecurityModalOpen(false)}
-      />
+      {isSecurityModalOpen && (
+        <Suspense fallback={null}>
+          <SecuritySettingsModal
+            isOpen={isSecurityModalOpen}
+            onClose={() => setIsSecurityModalOpen(false)}
+          />
+        </Suspense>
+      )}
 
       {/* Sticky Mobile CTA for quick access on phone screens */}
       {!user && !portalSlug && (

@@ -7,6 +7,7 @@ import { requireAuth, requireSuperAdmin, type AuthenticatedRequest } from './ten
 import { logAudit } from './audit.ts';
 import { toKobo, toNaira } from './financeUtils.ts';
 import { createImpersonationSessionAsync, destroySession, hashPassword, generateSalt } from './auth.ts';
+import { invalidateSchoolCache } from './postgresAuthService.ts';
 import { SCHOOL_STATUSES } from '../src/constants/index.ts';
 import { wrapRouterAsync, safeClientError } from './securityUtils.ts';
 
@@ -487,6 +488,7 @@ adminRouter.patch('/schools/:schoolId/status', requireAuth, requireSuperAdmin, a
   db.prepare(`
     UPDATE schools SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?
   `).run(status, schoolId);
+  invalidateSchoolCache(schoolId);
 
   // If status is SUSPENDED or EXPIRED, also update active subscriptions to reflect state
   if (['SUSPENDED', 'EXPIRED', 'CANCELLED'].includes(status)) {
@@ -570,6 +572,7 @@ adminRouter.delete('/schools/:schoolId', requireAuth, requireSuperAdmin, async (
       try {
         cacheDb.prepare("DELETE FROM sessions WHERE user_id IN (SELECT user_id FROM user_roles WHERE school_id = ?)").run(schoolId);
       } catch {}
+      invalidateSchoolCache(schoolId);
 
       logAudit({
         actorId: req.user!.id,

@@ -45,8 +45,9 @@ export default defineConfig(() => {
         },
                 workbox: {
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
-          // Cache hashed static assets, NOT index.html, so browsers always fetch fresh HTML online
-          globPatterns: ['**/*.{js,css,ico,png,svg,woff,woff2}'],
+          // Precache ONLY the core entry shell + vendor chunks (not all 30+ lazy route chunks),
+          // so first-time visitors on mobile networks download only what they need.
+          globPatterns: ['assets/index-*.{js,css}', 'assets/vendor-*.js', '*.{ico,svg}'],
           cleanupOutdatedCaches: true,
           clientsClaim: true,
           skipWaiting: true,
@@ -63,6 +64,20 @@ export default defineConfig(() => {
             {
               urlPattern: /^\/auth\/.*/,
               handler: 'NetworkOnly',
+            },
+            {
+              urlPattern: /^\/assets\/.*\.(?:js|css|woff2?)$/,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'bursariq-hashed-chunks-v1',
+                expiration: {
+                  maxEntries: 80,
+                  maxAgeSeconds: 60 * 60 * 24 * 30,
+                },
+                cacheableResponse: {
+                  statuses: [200],
+                },
+              },
             },
             {
               urlPattern: ({ request }) => request.mode === 'navigate',
@@ -87,6 +102,26 @@ export default defineConfig(() => {
         },
       }),
     ],
+    build: {
+      chunkSizeWarningLimit: 900,
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (!id.includes('node_modules')) return undefined;
+            if (id.includes('/react/') || id.includes('/react-dom/') || id.includes('/scheduler/')) {
+              return 'vendor-react';
+            }
+            if (id.includes('/lucide-react/')) {
+              return 'vendor-icons';
+            }
+            if (id.includes('/motion/') || id.includes('/framer-motion/')) {
+              return 'vendor-motion';
+            }
+            return undefined;
+          },
+        },
+      },
+    },
     resolve: {
       alias: {
         '@': path.resolve(process.cwd(), '.'),

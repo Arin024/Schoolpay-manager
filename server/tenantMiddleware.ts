@@ -1,6 +1,7 @@
 import type { Request, Response, NextFunction } from 'express';
 import { validateSession, type UserRecord, type UserRoleRecord } from './auth.ts';
-import { db } from './db.ts';
+import { db, getPgPool } from './db.ts';
+import { validateSessionPg, getSchoolCachedPg } from './postgresAuthService.ts';
 import { logAudit } from './audit.ts';
 
 export interface AuthenticatedRequest extends Request {
@@ -10,6 +11,7 @@ export interface AuthenticatedRequest extends Request {
   activeRole?: UserRoleRecord;
   targetSchoolId?: string;
   impersonatedBy?: string | null;
+  resolvedSchool?: { id: string; status: string; name: string; [key: string]: any } | null;
 }
 
 // 1. Authentication Middleware - extracts session token from Authorization header or cookie
@@ -34,8 +36,6 @@ export async function requireAuth(req: AuthenticatedRequest, res: Response, next
   let pgChecked = false;
   let pgErrored = false;
   try {
-    const { getPgPool } = await import('./db.ts');
-    const { validateSessionPg } = await import('./postgresAuthService.ts');
     const pool = getPgPool();
 
     if (pool) {
@@ -46,6 +46,7 @@ export async function requireAuth(req: AuthenticatedRequest, res: Response, next
         req.roles = sessionDataPg.roles as any;
         req.activeSchoolId = sessionDataPg.schoolId;
         req.impersonatedBy = sessionDataPg.impersonatedBy;
+        req.resolvedSchool = sessionDataPg.school || null;
         return next();
       }
     } else if (process.env.TEST_POSTGRES_URL) {
@@ -64,6 +65,7 @@ export async function requireAuth(req: AuthenticatedRequest, res: Response, next
           req.roles = sessionDataPg.roles as any;
           req.activeSchoolId = sessionDataPg.schoolId;
           req.impersonatedBy = sessionDataPg.impersonatedBy;
+          req.resolvedSchool = sessionDataPg.school || null;
           return next();
         }
       } finally {
@@ -127,34 +129,14 @@ export async function requireTenant(req: AuthenticatedRequest, res: Response, ne
       return res.status(400).json({ error: 'MISSING_TENANT_ID', message: 'Super admin must specify target school_id' });
     }
 
-    let school: { id: string; status: string; name: string } | undefined;
-    try {
-      const { getPgPool, cacheDb, markPgConnected } = await import('./db.ts');
-      const pool = getPgPool();
-      if (pool) {
-        const pgRes = await pool.query('SELECT * FROM schools WHERE id = $1', [requestedSchoolId]);
-        markPgConnected();
-        if (pgRes.rows.length > 0) {
-          const s = pgRes.rows[0];
-          school = s as any;
-          try {
-            cacheDb.prepare(`
-              INSERT INTO schools (id, name, slug, type, status, address, state, lga, phone, email, website, current_plan_id)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-              ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                status = excluded.status,
-                address = excluded.address,
-                state = excluded.state,
-                lga = excluded.lga,
-                phone = excluded.phone,
-                email = excluded.email,
-                website = excluded.website
-            `).run(s.id, s.name, s.slug, s.type || 'MIXED', s.status || 'TRIAL', s.address || '', s.state || '', s.lga || '', s.phone || '', s.email || '', s.website || null, s.current_plan_id || null);
-          } catch {}
-        }
-      }
-    } catch {}
+    let school: { id: string; status: string; name: string } | undefined =
+      req.resolvedSchool && req.resolvedSchool.id === requestedSchoolId ? req.resolvedSchool : undefined;
+    if (!school) {
+      try {
+        const pgSchool = await getSchoolCachedPg(requestedSchoolId);
+        if (pgSchool) school = pgSchool;
+      } catch {}
+    }
     if (!school) {
       school = db.prepare('SELECT * FROM schools WHERE id = ?').get(requestedSchoolId) as { id: string; status: string; name: string } | undefined;
     }
@@ -223,35 +205,15 @@ export async function requireTenant(req: AuthenticatedRequest, res: Response, ne
   }
   req.activeRole = matchedRole;
 
-  // Check school status (Authoritative Neon PostgreSQL first, local cache fallback)
-  let school: { id: string; status: string; name: string } | undefined;
-  try {
-    const { getPgPool, cacheDb, markPgConnected } = await import('./db.ts');
-    const pool = getPgPool();
-    if (pool) {
-      const pgRes = await pool.query('SELECT * FROM schools WHERE id = $1', [req.targetSchoolId]);
-      markPgConnected();
-      if (pgRes.rows.length > 0) {
-        const s = pgRes.rows[0];
-        school = s as any;
-        try {
-          cacheDb.prepare(`
-            INSERT INTO schools (id, name, slug, type, status, address, state, lga, phone, email, website, current_plan_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-              name = excluded.name,
-              status = excluded.status,
-              address = excluded.address,
-              state = excluded.state,
-              lga = excluded.lga,
-              phone = excluded.phone,
-              email = excluded.email,
-              website = excluded.website
-          `).run(s.id, s.name, s.slug, s.type || 'MIXED', s.status || 'TRIAL', s.address || '', s.state || '', s.lga || '', s.phone || '', s.email || '', s.website || null, s.current_plan_id || null);
-        } catch {}
-      }
-    }
-  } catch {}
+  // Check school status (reuse pre-fetched session school or 15s cached Neon PG lookup)
+  let school: { id: string; status: string; name: string } | undefined =
+    req.resolvedSchool && req.resolvedSchool.id === req.targetSchoolId ? req.resolvedSchool : undefined;
+  if (!school) {
+    try {
+      const pgSchool = await getSchoolCachedPg(req.targetSchoolId);
+      if (pgSchool) school = pgSchool;
+    } catch {}
+  }
   if (!school) {
     school = db.prepare('SELECT id, status, name FROM schools WHERE id = ?').get(req.targetSchoolId) as { id: string; status: string; name: string } | undefined;
   }

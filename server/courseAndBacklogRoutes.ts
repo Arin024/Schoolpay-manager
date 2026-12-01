@@ -40,6 +40,372 @@ async function dualWrite(sqlPg: string, sqlSq: string, params: any[]) {
   }
 }
 
+interface CourseRegBatchRow {
+  id: string;
+  school_id: string;
+  student_id: string;
+  academic_session_id: string;
+  term_id: string;
+  class_id: string | null;
+  subject_id: string;
+  credit_units_snapshot: number;
+  registration_type: string;
+  status: string;
+  registered_by: string | null;
+}
+
+async function batchUpsertCourseRegistrations(rows: CourseRegBatchRow[]): Promise<number> {
+  if (rows.length === 0) return 0;
+  // Deduplicate by unique conflict key (last entry wins) to prevent PG 21000 errors
+  const dedup = new Map<string, CourseRegBatchRow>();
+  for (const r of rows) {
+    dedup.set(`${r.school_id}::${r.student_id}::${r.academic_session_id}::${r.term_id}::${r.subject_id}`, r);
+  }
+  const uniqueRows = Array.from(dedup.values());
+  const pool = getPgPool();
+
+  if (pool) {
+    const CHUNK = 100;
+    for (let i = 0; i < uniqueRows.length; i += CHUNK) {
+      const slice = uniqueRows.slice(i, i + CHUNK);
+      const valuesSql: string[] = [];
+      const params: any[] = [];
+      slice.forEach((r, idx) => {
+        const base = idx * 11;
+        valuesSql.push(
+          `($${base + 1},$${base + 2},$${base + 3},$${base + 4},$${base + 5},$${base + 6},$${base + 7},$${base + 8},$${base + 9},$${base + 10},$${base + 11},CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`
+        );
+        params.push(
+          r.id,
+          r.school_id,
+          r.student_id,
+          r.academic_session_id,
+          r.term_id,
+          r.class_id,
+          r.subject_id,
+          r.credit_units_snapshot,
+          r.registration_type,
+          r.status,
+          r.registered_by
+        );
+      });
+      await queryPg(
+        `INSERT INTO student_course_registrations (
+           id, school_id, student_id, academic_session_id, term_id, class_id, subject_id,
+           credit_units_snapshot, registration_type, status, registered_by, created_at, updated_at
+         ) VALUES ${valuesSql.join(',')}
+         ON CONFLICT (school_id, student_id, academic_session_id, term_id, subject_id) DO UPDATE SET
+           class_id = COALESCE(EXCLUDED.class_id, student_course_registrations.class_id),
+           credit_units_snapshot = EXCLUDED.credit_units_snapshot,
+           registration_type = EXCLUDED.registration_type,
+           status = EXCLUDED.status,
+           updated_at = CURRENT_TIMESTAMP`,
+        params
+      );
+    }
+  }
+
+  try {
+    const stmt = cacheDb.prepare(
+      `INSERT INTO student_course_registrations (
+         id, school_id, student_id, academic_session_id, term_id, class_id, subject_id,
+         credit_units_snapshot, registration_type, status, registered_by, created_at, updated_at
+       ) VALUES (?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+       ON CONFLICT(school_id, student_id, academic_session_id, term_id, subject_id) DO UPDATE SET
+         class_id = COALESCE(excluded.class_id, student_course_registrations.class_id),
+         credit_units_snapshot = excluded.credit_units_snapshot,
+         registration_type = excluded.registration_type,
+         status = excluded.status,
+         updated_at = CURRENT_TIMESTAMP`
+    );
+    cacheDb.exec('BEGIN TRANSACTION;');
+    try {
+      for (const r of uniqueRows) {
+        stmt.run(
+          r.id,
+          r.school_id,
+          r.student_id,
+          r.academic_session_id,
+          r.term_id,
+          r.class_id,
+          r.subject_id,
+          r.credit_units_snapshot,
+          r.registration_type,
+          r.status,
+          r.registered_by
+        );
+      }
+      cacheDb.exec('COMMIT;');
+    } catch (sqTxnErr) {
+      try { cacheDb.exec('ROLLBACK;'); } catch {}
+      throw sqTxnErr;
+    }
+  } catch (e: any) {
+    if (!pool) throw e;
+  }
+
+  return uniqueRows.length;
+}
+
+interface ScoreBatchRow {
+  id: string;
+  school_id: string;
+  examination_id: string;
+  student_id: string;
+  class_id: string;
+  subject_id: string;
+  academic_session_id: string;
+  term_id: string;
+  ca_score: number;
+  exam_score: number;
+  total_score: number;
+  grade: string | null;
+  grade_remark: string | null;
+  status: string;
+  entered_by: string | null;
+}
+
+async function batchUpsertStudentScores(rows: ScoreBatchRow[]): Promise<number> {
+  if (rows.length === 0) return 0;
+  // Deduplicate by unique conflict key (examination_id, student_id, subject_id)
+  const dedup = new Map<string, ScoreBatchRow>();
+  for (const r of rows) {
+    dedup.set(`${r.examination_id}::${r.student_id}::${r.subject_id}`, r);
+  }
+  const uniqueRows = Array.from(dedup.values());
+  const pool = getPgPool();
+
+  if (pool) {
+    const CHUNK = 100;
+    for (let i = 0; i < uniqueRows.length; i += CHUNK) {
+      const slice = uniqueRows.slice(i, i + CHUNK);
+      const valuesSql: string[] = [];
+      const params: any[] = [];
+      slice.forEach((r, idx) => {
+        const base = idx * 15;
+        valuesSql.push(
+          `($${base + 1},$${base + 2},$${base + 3},$${base + 4},$${base + 5},$${base + 6},$${base + 7},$${base + 8},$${base + 9},$${base + 10},$${base + 11},$${base + 12},$${base + 13},$${base + 14},$${base + 15},CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`
+        );
+        params.push(
+          r.id,
+          r.school_id,
+          r.examination_id,
+          r.student_id,
+          r.class_id,
+          r.subject_id,
+          r.academic_session_id,
+          r.term_id,
+          r.ca_score,
+          r.exam_score,
+          r.total_score,
+          r.grade,
+          r.grade_remark,
+          r.status,
+          r.entered_by
+        );
+      });
+      await queryPg(
+        `INSERT INTO student_scores (
+           id, school_id, examination_id, student_id, class_id, subject_id, academic_session_id, term_id,
+           ca_score, exam_score, total_score, grade, grade_remark, status, entered_by, created_at, updated_at
+         ) VALUES ${valuesSql.join(',')}
+         ON CONFLICT (examination_id, student_id, subject_id) DO UPDATE SET
+           class_id = EXCLUDED.class_id,
+           ca_score = EXCLUDED.ca_score,
+           exam_score = EXCLUDED.exam_score,
+           total_score = EXCLUDED.total_score,
+           grade = EXCLUDED.grade,
+           grade_remark = EXCLUDED.grade_remark,
+           status = EXCLUDED.status,
+           updated_at = CURRENT_TIMESTAMP`,
+        params
+      );
+    }
+  }
+
+  try {
+    const stmt = cacheDb.prepare(
+      `INSERT INTO student_scores (
+         id, school_id, examination_id, student_id, class_id, subject_id, academic_session_id, term_id,
+         ca_score, exam_score, total_score, grade, grade_remark, status, entered_by, created_at, updated_at
+       ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+       ON CONFLICT(examination_id, student_id, subject_id) DO UPDATE SET
+         class_id = excluded.class_id,
+         ca_score = excluded.ca_score,
+         exam_score = excluded.exam_score,
+         total_score = excluded.total_score,
+         grade = excluded.grade,
+         grade_remark = excluded.grade_remark,
+         status = excluded.status,
+         updated_at = CURRENT_TIMESTAMP`
+    );
+    cacheDb.exec('BEGIN TRANSACTION;');
+    try {
+      for (const r of uniqueRows) {
+        stmt.run(
+          r.id,
+          r.school_id,
+          r.examination_id,
+          r.student_id,
+          r.class_id,
+          r.subject_id,
+          r.academic_session_id,
+          r.term_id,
+          r.ca_score,
+          r.exam_score,
+          r.total_score,
+          r.grade,
+          r.grade_remark,
+          r.status,
+          r.entered_by
+        );
+      }
+      cacheDb.exec('COMMIT;');
+    } catch (sqTxnErr) {
+      try { cacheDb.exec('ROLLBACK;'); } catch {}
+      throw sqTxnErr;
+    }
+  } catch (e: any) {
+    if (!pool) throw e;
+  }
+
+  return uniqueRows.length;
+}
+
+interface ReportCardSummaryBatchRow {
+  id: string;
+  school_id: string;
+  student_id: string;
+  class_id: string | null;
+  academic_session_id: string;
+  term_id: string;
+  examination_id: string | null;
+  status: string;
+  total_score: number;
+  average_score: number;
+  subjects_count: number;
+  class_position: number;
+  class_size: number;
+  verification_code: string;
+  created_by: string | null;
+  published_by: string | null;
+}
+
+async function batchUpsertReportCardSummaries(rows: ReportCardSummaryBatchRow[], publishScores: boolean): Promise<void> {
+  if (rows.length === 0) return;
+  const dedup = new Map<string, ReportCardSummaryBatchRow>();
+  for (const r of rows) {
+    dedup.set(`${r.school_id}::${r.student_id}::${r.academic_session_id}::${r.term_id}`, r);
+  }
+  const uniqueRows = Array.from(dedup.values());
+  const pool = getPgPool();
+  const pubAtSql = publishScores ? 'CURRENT_TIMESTAMP' : 'NULL';
+
+  if (pool) {
+    const CHUNK = 50;
+    for (let i = 0; i < uniqueRows.length; i += CHUNK) {
+      const slice = uniqueRows.slice(i, i + CHUNK);
+      const valuesSql: string[] = [];
+      const params: any[] = [];
+      slice.forEach((r, idx) => {
+        const base = idx * 16;
+        valuesSql.push(
+          `($${base + 1},$${base + 2},$${base + 3},$${base + 4},$${base + 5},$${base + 6},$${base + 7},$${base + 8},$${base + 9},$${base + 10},$${base + 11},$${base + 12},$${base + 13},$${base + 14},$${base + 15},$${base + 16},${pubAtSql},CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`
+        );
+        params.push(
+          r.id,
+          r.school_id,
+          r.student_id,
+          r.class_id,
+          r.academic_session_id,
+          r.term_id,
+          r.examination_id,
+          r.status,
+          r.total_score,
+          r.average_score,
+          r.subjects_count,
+          r.class_position,
+          r.class_size,
+          r.verification_code,
+          r.created_by,
+          r.published_by
+        );
+      });
+      await queryPg(
+        `INSERT INTO report_cards (
+           id, school_id, student_id, class_id, academic_session_id, term_id, examination_id,
+           status, total_score, average_score, subjects_count, class_position, class_size,
+           verification_code, created_by, published_by, published_at, created_at, updated_at
+         ) VALUES ${valuesSql.join(',')}
+         ON CONFLICT (school_id, student_id, academic_session_id, term_id) DO UPDATE SET
+           class_id = EXCLUDED.class_id,
+           examination_id = COALESCE(EXCLUDED.examination_id, report_cards.examination_id),
+           status = CASE WHEN EXCLUDED.status = 'PUBLISHED' THEN 'PUBLISHED' ELSE report_cards.status END,
+           total_score = EXCLUDED.total_score,
+           average_score = EXCLUDED.average_score,
+           subjects_count = EXCLUDED.subjects_count,
+           class_position = EXCLUDED.class_position,
+           class_size = EXCLUDED.class_size,
+           published_by = COALESCE(report_cards.published_by, EXCLUDED.published_by),
+           published_at = COALESCE(report_cards.published_at, EXCLUDED.published_at),
+           updated_at = CURRENT_TIMESTAMP`,
+        params
+      );
+    }
+  }
+
+  try {
+    const stmt = cacheDb.prepare(
+      `INSERT INTO report_cards (
+         id, school_id, student_id, class_id, academic_session_id, term_id, examination_id,
+         status, total_score, average_score, subjects_count, class_position, class_size,
+         verification_code, created_by, published_by, published_at, created_at, updated_at
+       ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,${pubAtSql},CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+       ON CONFLICT(school_id, student_id, academic_session_id, term_id) DO UPDATE SET
+         class_id = excluded.class_id,
+         examination_id = COALESCE(excluded.examination_id, report_cards.examination_id),
+         status = CASE WHEN excluded.status = 'PUBLISHED' THEN 'PUBLISHED' ELSE report_cards.status END,
+         total_score = excluded.total_score,
+         average_score = excluded.average_score,
+         subjects_count = excluded.subjects_count,
+         class_position = excluded.class_position,
+         class_size = excluded.class_size,
+         published_by = COALESCE(report_cards.published_by, excluded.published_by),
+         published_at = COALESCE(report_cards.published_at, excluded.published_at),
+         updated_at = CURRENT_TIMESTAMP`
+    );
+    cacheDb.exec('BEGIN TRANSACTION;');
+    try {
+      for (const r of uniqueRows) {
+        stmt.run(
+          r.id,
+          r.school_id,
+          r.student_id,
+          r.class_id,
+          r.academic_session_id,
+          r.term_id,
+          r.examination_id,
+          r.status,
+          r.total_score,
+          r.average_score,
+          r.subjects_count,
+          r.class_position,
+          r.class_size,
+          r.verification_code,
+          r.created_by,
+          r.published_by
+        );
+      }
+      cacheDb.exec('COMMIT;');
+    } catch (sqTxnErr) {
+      try { cacheDb.exec('ROLLBACK;'); } catch {}
+      throw sqTxnErr;
+    }
+  } catch (e: any) {
+    if (!pool) throw e;
+  }
+}
+
 function sanitizeCreditUnits(val: unknown, fallback = 3): number {
   if (val === undefined || val === null || String(val).trim() === '') return fallback;
   const n = Number(val);
@@ -258,18 +624,28 @@ courseAndBacklogRouter.post(
         }
 
         // 1. Match active subject within same tenant + same class + same semester + same department scope
-        //    NEVER match two differently named courses via an auto-generated code!
+        //    NEVER collide two distinct structured course codes (e.g. FHC121 vs FHC122 both titled "FHC")!
         const normDept = (cleanDept || '').toLowerCase();
         const normNameKey = normalizeSubjectNameKey(cleanName);
+        const hasStructuredRawCode = isStructuredCourseCode(rawCode);
         let existing = existingSubjects.find((s) => {
           if (Number(s.is_deleted || 0) === 1) return false;
           const sameClass = (s.class_id || null) === resolvedClassId;
           const sameSem = (normalizeSemesterTag(s.semester_tag) || null) === cleanSemTag;
           const sameDept = String(s.department || '').trim().toLowerCase() === normDept;
           if (!sameClass || !sameSem || !sameDept) return false;
-          const sameExplicitCode = Boolean(rawCodeKey) && normalizeSubjectCodeKey(s.code) === rawCodeKey;
+          const existingCodeKey = normalizeSubjectCodeKey(s.code);
+          const sameExplicitCode = Boolean(rawCodeKey) && existingCodeKey === rawCodeKey;
+          if (sameExplicitCode) return true;
           const sameName = normalizeSubjectNameKey(s.name) === normNameKey;
-          return sameExplicitCode || sameName;
+          if (sameName) {
+            // If both carry distinct structured course codes (e.g. GNS201 vs GNS202), keep them separate!
+            if (hasStructuredRawCode && isStructuredCourseCode(s.code) && existingCodeKey !== rawCodeKey) {
+              return false;
+            }
+            return true;
+          }
+          return false;
         });
 
         // 2. If not active in this scope, check for a soft-deleted subject with the same name+department or explicit code
@@ -277,12 +653,16 @@ courseAndBacklogRouter.post(
           existing = existingSubjects.find((s) => {
             if (Number(s.is_deleted || 0) !== 1) return false;
             const sameDept = String(s.department || '').trim().toLowerCase() === normDept;
-            const sameName = normalizeSubjectNameKey(s.name) === normNameKey && sameDept;
+            const existingCodeKey = normalizeSubjectCodeKey(s.code);
             const sameExplicitCode =
               Boolean(rawCodeKey) &&
-              normalizeSubjectCodeKey(s.code) === rawCodeKey &&
+              existingCodeKey === rawCodeKey &&
               (s.class_id || null) === resolvedClassId &&
               sameDept;
+            const sameName =
+              normalizeSubjectNameKey(s.name) === normNameKey &&
+              sameDept &&
+              !(hasStructuredRawCode && isStructuredCourseCode(s.code) && existingCodeKey !== rawCodeKey);
             return sameName || sameExplicitCode;
           });
         }
@@ -373,12 +753,67 @@ courseAndBacklogRouter.post(
           const msg = String(rowErr?.message || '');
           const isDup = rowErr?.code === '23505' || /unique|duplicate/i.test(msg);
           if (isDup) {
-            // Fallback: find any existing row with the same name + department in this school and update if allowed
-            const fallbackRow = existingSubjects.find(
+            // If this is a distinct structured course code sharing a short title (e.g. GNS201 vs GNS202 titled "GNS"),
+            // insert with a disambiguated title so neither course overwrites the other.
+            const exactSameCodeRow = existingSubjects.find(
               (s) =>
-                String(s.name || '').trim().toLowerCase() === cleanName.toLowerCase() &&
+                Boolean(rawCodeKey) &&
+                normalizeSubjectCodeKey(s.code) === rawCodeKey &&
+                (s.class_id || null) === resolvedClassId &&
                 String(s.department || '').trim().toLowerCase() === normDept
             );
+            if (!exactSameCodeRow && hasStructuredRawCode) {
+              const disambiguatedName = `${cleanName} (${cleanCode})`.slice(0, 200);
+              const retryId = newId('sub');
+              try {
+                await dualWrite(
+                  `INSERT INTO subjects (
+                    id, school_id, name, code, department, class_id, credit_units, course_type, semester_tag, status, is_deleted, created_at, updated_at
+                  ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
+                  `INSERT INTO subjects (
+                    id, school_id, name, code, department, class_id, credit_units, course_type, semester_tag, status, is_deleted, created_at, updated_at
+                  ) VALUES (?,?,?,?,?,?,?,?,?,?,0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
+                  [
+                    retryId,
+                    schoolId,
+                    disambiguatedName,
+                    cleanCode,
+                    cleanDept,
+                    resolvedClassId,
+                    cleanUnits,
+                    cleanType,
+                    cleanSemTag,
+                    validStatus,
+                  ]
+                );
+                const created = {
+                  id: retryId,
+                  school_id: schoolId,
+                  name: disambiguatedName,
+                  code: cleanCode,
+                  department: cleanDept,
+                  class_id: resolvedClassId,
+                  credit_units: cleanUnits,
+                  course_type: cleanType,
+                  semester_tag: cleanSemTag,
+                  status: validStatus,
+                  is_deleted: 0,
+                };
+                existingSubjects.push(created);
+                savedSubjects.push(created);
+                createdCount += 1;
+                continue;
+              } catch {}
+            }
+
+            // Fallback: find matching row in this school and update if allowed
+            const fallbackRow =
+              exactSameCodeRow ||
+              existingSubjects.find(
+                (s) =>
+                  String(s.name || '').trim().toLowerCase() === cleanName.toLowerCase() &&
+                  String(s.department || '').trim().toLowerCase() === normDept
+              );
             if (fallbackRow && update_existing) {
               try {
                 await dualWrite(
@@ -1366,52 +1801,30 @@ courseAndBacklogRouter.post(
         return res.status(400).json({ error: 'NO_VALID_SUBJECTS', message: 'None of the selected courses were found.' });
       }
 
-      let registeredCount = 0;
       const touchedTermIds = new Set<string>();
+      const pendingRegRows: CourseRegBatchRow[] = [];
       for (const stu of targetStudents) {
         const regClassId = class_id || stu.class_id || null;
         for (const sub of validSubjects) {
           for (const resolvedTermId of sub.targetTermIds) {
             touchedTermIds.add(resolvedTermId);
-            const id = newId('creg');
-            await dualWrite(
-              `INSERT INTO student_course_registrations (
-                 id, school_id, student_id, academic_session_id, term_id, class_id, subject_id,
-                 credit_units_snapshot, registration_type, status, registered_by, created_at, updated_at
-               ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'REGISTERED',$10,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
-               ON CONFLICT (school_id, student_id, academic_session_id, term_id, subject_id) DO UPDATE SET
-                 class_id = COALESCE(EXCLUDED.class_id, student_course_registrations.class_id),
-                 credit_units_snapshot = EXCLUDED.credit_units_snapshot,
-                 registration_type = EXCLUDED.registration_type,
-                 status = 'REGISTERED',
-                 updated_at = CURRENT_TIMESTAMP`,
-              `INSERT INTO student_course_registrations (
-                 id, school_id, student_id, academic_session_id, term_id, class_id, subject_id,
-                 credit_units_snapshot, registration_type, status, registered_by, created_at, updated_at
-               ) VALUES (?,?,?,?,?,?,?,?,?,'REGISTERED',?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
-               ON CONFLICT(school_id, student_id, academic_session_id, term_id, subject_id) DO UPDATE SET
-                 class_id = COALESCE(excluded.class_id, student_course_registrations.class_id),
-                 credit_units_snapshot = excluded.credit_units_snapshot,
-                 registration_type = excluded.registration_type,
-                 status = 'REGISTERED',
-                 updated_at = CURRENT_TIMESTAMP`,
-              [
-                id,
-                schoolId,
-                stu.id,
-                academic_session_id,
-                resolvedTermId,
-                regClassId,
-                sub.id,
-                sub.credit_units,
-                sub.registration_type,
-                actorId,
-              ]
-            );
-            registeredCount += 1;
+            pendingRegRows.push({
+              id: newId('creg'),
+              school_id: schoolId,
+              student_id: stu.id,
+              academic_session_id,
+              term_id: resolvedTermId,
+              class_id: regClassId,
+              subject_id: sub.id,
+              credit_units_snapshot: sub.credit_units,
+              registration_type: sub.registration_type,
+              status: 'REGISTERED',
+              registered_by: actorId,
+            });
           }
         }
       }
+      const registeredCount = await batchUpsertCourseRegistrations(pendingRegRows);
 
       const affectedTerms = targetTerms.filter((t) => touchedTermIds.has(t.id));
       const termsSummary = affectedTerms.map((t) => t.name).join(' & ');
@@ -1827,9 +2240,21 @@ courseAndBacklogRouter.post(
 
       const { sesByName, terms, clsByName, subjects } = analysis.existingMaps;
 
-      // Cache exams per (session_id, term_id, class_id, dept)
+      // Cache exams per (session_id, term_id, class_id)
       const examCache = new Map<string, string>();
-      const historyRecorded = new Set<string>();
+      const historyCandidates = new Map<
+        string,
+        {
+          student_id: string;
+          session_id: string;
+          session_name: string;
+          class_id: string;
+          class_name: string;
+          class_arm_id: string | null;
+          class_arm_name: string | null;
+          is_current_session: boolean;
+        }
+      >();
       const touchedSessionTerms = new Map<string, { sessionId: string; termId: string; studentIds: Set<string>; examId: string | null }>();
       const touchedSessions = new Map<string, Set<string>>();
 
@@ -1837,9 +2262,143 @@ courseAndBacklogRouter.post(
       let termsCreated = 0;
       let classesCreated = 0;
       let subjectsCreated = 0;
-      let registrationsSaved = 0;
-      let scoresSaved = 0;
 
+      const pendingRegistrations: CourseRegBatchRow[] = [];
+      const pendingScores: ScoreBatchRow[] = [];
+
+      // Conflict-proof subject creator: guarantees distinct course codes sharing short titles
+      // (e.g. GNS201 & GNS202 both titled "GNS", or FHC121 & FHC122 titled "FHC") NEVER fail with 23505!
+      const resolveOrCreateSubjectSafe = async (params: {
+        explicitCode: string;
+        subjectName: string;
+        classId: string;
+        department: string | null;
+        creditUnits: number;
+        semesterTag: string | null;
+      }) => {
+        const matched = findMatchingSubjectStrict(subjects, {
+          explicitCode: params.explicitCode,
+          subjectName: params.subjectName,
+          classId: params.classId,
+          department: params.department,
+        });
+        if (matched) return matched;
+
+        const subId = newId('sub');
+        const safeSubName = (params.subjectName || params.explicitCode).slice(0, 200);
+        const safeSubCode = (
+          params.explicitCode || generateUniqueSubjectCode(safeSubName, subjects)
+        ).slice(0, 32);
+
+        const tryInsertSubject = async (nameToInsert: string, codeToInsert: string) => {
+          await dualWrite(
+            `INSERT INTO subjects (
+               id, school_id, name, code, class_id, department, credit_units, course_type, semester_tag, status, is_deleted, created_at, updated_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,'CORE',$8,'ACTIVE',0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
+            `INSERT INTO subjects (
+               id, school_id, name, code, class_id, department, credit_units, course_type, semester_tag, status, is_deleted, created_at, updated_at
+             ) VALUES (?,?,?,?,?,?,?,'CORE',?,'ACTIVE',0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
+            [subId, schoolId, nameToInsert, codeToInsert, params.classId, params.department, params.creditUnits, params.semesterTag]
+          );
+          const created = {
+            id: subId,
+            name: nameToInsert,
+            code: codeToInsert,
+            class_id: params.classId,
+            department: params.department,
+            credit_units: params.creditUnits,
+            semester_tag: params.semesterTag,
+            is_deleted: 0,
+          };
+          subjects.push(created);
+          subjectsCreated += 1;
+          return created;
+        };
+
+        try {
+          return await tryInsertSubject(safeSubName, safeSubCode);
+        } catch (subErr: any) {
+          const isDup = subErr?.code === '23505' || /unique|duplicate/i.test(String(subErr?.message || ''));
+          if (!isDup) throw subErr;
+
+          // 1. Check DB for an existing subject (including soft-deleted) matching exact code or exact name+scope
+          const dbMatches = await dbAll(
+            `SELECT id, name, code, class_id, department, credit_units, semester_tag, is_deleted
+             FROM subjects
+             WHERE school_id = $1
+               AND (LOWER(name) = LOWER($2) OR UPPER(COALESCE(code, '')) = UPPER($3))`,
+            `SELECT id, name, code, class_id, department, credit_units, semester_tag, is_deleted
+             FROM subjects
+             WHERE school_id = ?
+               AND (LOWER(name) = LOWER(?) OR UPPER(COALESCE(code, '')) = UPPER(?))`,
+            [schoolId, safeSubName, safeSubCode]
+          );
+
+          const targetCodeKey = normalizeSubjectCodeKey(safeSubCode);
+          const hasStructured = isStructuredCourseCode(params.explicitCode);
+
+          const exactCodeExisting = dbMatches.find(
+            (m) =>
+              normalizeSubjectCodeKey(m.code) === targetCodeKey &&
+              (!m.class_id || m.class_id === params.classId)
+          );
+          if (exactCodeExisting) {
+            if (Number(exactCodeExisting.is_deleted || 0) === 1) {
+              await dualWrite(
+                `UPDATE subjects SET is_deleted = 0, status = 'ACTIVE', credit_units = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND school_id = $3`,
+                `UPDATE subjects SET is_deleted = 0, status = 'ACTIVE', credit_units = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND school_id = ?`,
+                [params.creditUnits, exactCodeExisting.id, schoolId]
+              );
+              exactCodeExisting.is_deleted = 0;
+            }
+            if (!subjects.some((s) => s.id === exactCodeExisting.id)) subjects.push(exactCodeExisting);
+            return exactCodeExisting;
+          }
+
+          // 2. If a distinct structured course code collided on an older name-only constraint, disambiguate title with code
+          if (hasStructured) {
+            const disambiguated = `${safeSubName} (${safeSubCode})`.slice(0, 200);
+            try {
+              return await tryInsertSubject(disambiguated, safeSubCode);
+            } catch (retryErr: any) {
+              const disambigExisting = await dbGet(
+                `SELECT id, name, code, class_id, department, credit_units, semester_tag, is_deleted
+                 FROM subjects WHERE school_id = $1 AND LOWER(name) = LOWER($2) LIMIT 1`,
+                `SELECT id, name, code, class_id, department, credit_units, semester_tag, is_deleted
+                 FROM subjects WHERE school_id = ? AND LOWER(name) = LOWER(?) LIMIT 1`,
+                [schoolId, disambiguated]
+              );
+              if (disambigExisting) {
+                if (!subjects.some((s) => s.id === disambigExisting.id)) subjects.push(disambigExisting);
+                return disambigExisting;
+              }
+              throw retryErr;
+            }
+          }
+
+          // 3. Otherwise reuse the matching name row cleanly
+          const sameNameExisting = dbMatches.find(
+            (m) => normalizeSubjectNameKey(m.name) === normalizeSubjectNameKey(safeSubName)
+          );
+          if (sameNameExisting) {
+            if (Number(sameNameExisting.is_deleted || 0) === 1) {
+              await dualWrite(
+                `UPDATE subjects SET is_deleted = 0, status = 'ACTIVE', updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND school_id = $2`,
+                `UPDATE subjects SET is_deleted = 0, status = 'ACTIVE', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND school_id = ?`,
+                [sameNameExisting.id, schoolId]
+              );
+              sameNameExisting.is_deleted = 0;
+            }
+            if (!subjects.some((s) => s.id === sameNameExisting.id)) subjects.push(sameNameExisting);
+            return sameNameExisting;
+          }
+
+          throw subErr;
+        }
+      };
+
+      // Phase A: Resolve/create dimension entities (sessions, terms, classes, subjects, examinations)
+      // and stage all course registrations + scores for batched multi-row UPSERT
       for (const row of analysis.validRows) {
         // 1. Resolve or create academic session (NEVER disturb an existing active session when adding past years!)
         const yearMatch = row.session_name.match(/(19\d{2}|20\d{2})/);
@@ -1850,162 +2409,125 @@ courseAndBacklogRouter.post(
         let ses = sesByName.get(row.session_name.toLowerCase());
         if (!ses) {
           const sesId = newId('ses');
-          await dualWrite(
-            `INSERT INTO academic_sessions (id, school_id, name, start_date, end_date, status, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, 'COMPLETED', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
-            `INSERT INTO academic_sessions (id, school_id, name, start_date, end_date, status, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, 'COMPLETED', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
-            [sesId, schoolId, row.session_name, derivedStartDate, derivedEndDate]
-          );
-          ses = { id: sesId, name: row.session_name, status: 'COMPLETED' };
+          try {
+            await dualWrite(
+              `INSERT INTO academic_sessions (id, school_id, name, start_date, end_date, status, created_at, updated_at)
+               VALUES ($1, $2, $3, $4, $5, 'COMPLETED', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+              `INSERT INTO academic_sessions (id, school_id, name, start_date, end_date, status, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, 'COMPLETED', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+              [sesId, schoolId, row.session_name, derivedStartDate, derivedEndDate]
+            );
+            ses = { id: sesId, name: row.session_name, status: 'COMPLETED' };
+            sessionsCreated += 1;
+          } catch (sesErr: any) {
+            const existingDbSes = await dbGet(
+              `SELECT id, name, status FROM academic_sessions WHERE school_id = $1 AND LOWER(name) = LOWER($2) LIMIT 1`,
+              `SELECT id, name, status FROM academic_sessions WHERE school_id = ? AND LOWER(name) = LOWER(?) LIMIT 1`,
+              [schoolId, row.session_name]
+            );
+            if (!existingDbSes) throw sesErr;
+            ses = existingDbSes;
+          }
           sesByName.set(row.session_name.toLowerCase(), ses);
-          sessionsCreated += 1;
         }
         const isCurrentSession = String(ses.status || '').toUpperCase() === 'ACTIVE';
 
-        // 2. Resolve or create term/semester using canonical cycle matching (First Semester == 1st Semester, First Term == 1st Term!)
+        // 2. Resolve or create term/semester using canonical cycle matching
         let term = findMatchingTermInSession(terms, ses.id, row.term_name);
         if (!term) {
           const tId = newId('trm');
           const termStatus = isCurrentSession ? 'UPCOMING' : 'COMPLETED';
-          await dualWrite(
-            `INSERT INTO terms (id, school_id, academic_session_id, name, start_date, end_date, status, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
-            `INSERT INTO terms (id, school_id, academic_session_id, name, start_date, end_date, status, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
-            [tId, schoolId, ses.id, row.term_name, derivedStartDate, derivedEndDate, termStatus]
-          );
-          term = { id: tId, name: row.term_name, academic_session_id: ses.id, status: termStatus };
+          try {
+            await dualWrite(
+              `INSERT INTO terms (id, school_id, academic_session_id, name, start_date, end_date, status, created_at, updated_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+              `INSERT INTO terms (id, school_id, academic_session_id, name, start_date, end_date, status, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+              [tId, schoolId, ses.id, row.term_name, derivedStartDate, derivedEndDate, termStatus]
+            );
+            term = { id: tId, name: row.term_name, academic_session_id: ses.id, status: termStatus };
+            termsCreated += 1;
+          } catch (termErr: any) {
+            const existingDbTerm = await dbGet(
+              `SELECT id, name, academic_session_id, status FROM terms WHERE school_id = $1 AND academic_session_id = $2 AND LOWER(name) = LOWER($3) LIMIT 1`,
+              `SELECT id, name, academic_session_id, status FROM terms WHERE school_id = ? AND academic_session_id = ? AND LOWER(name) = LOWER(?) LIMIT 1`,
+              [schoolId, ses.id, row.term_name]
+            );
+            if (!existingDbTerm) throw termErr;
+            term = existingDbTerm;
+          }
           terms.push(term);
-          termsCreated += 1;
         }
 
         // 3. Resolve or create class/level
         let cls = clsByName.get(row.class_name.toLowerCase());
         if (!cls) {
           const cId = newId('cls');
-          await dualWrite(
-            `INSERT INTO classes (id, school_id, name, level, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
-            `INSERT INTO classes (id, school_id, name, level, created_at, updated_at)
-             VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
-            [cId, schoolId, row.class_name, row.class_name]
-          );
-          cls = { id: cId, name: row.class_name };
+          try {
+            await dualWrite(
+              `INSERT INTO classes (id, school_id, name, level, created_at, updated_at)
+               VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+              `INSERT INTO classes (id, school_id, name, level, created_at, updated_at)
+               VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+              [cId, schoolId, row.class_name, row.class_name]
+            );
+            cls = { id: cId, name: row.class_name };
+            classesCreated += 1;
+          } catch (clsErr: any) {
+            const existingDbCls = await dbGet(
+              `SELECT id, name FROM classes WHERE school_id = $1 AND LOWER(name) = LOWER($2) LIMIT 1`,
+              `SELECT id, name FROM classes WHERE school_id = ? AND LOWER(name) = LOWER(?) LIMIT 1`,
+              [schoolId, row.class_name]
+            );
+            if (!existingDbCls) throw clsErr;
+            cls = existingDbCls;
+          }
           clsByName.set(row.class_name.toLowerCase(), cls);
-          classesCreated += 1;
         }
 
-        // 4. Resolve or create course/subject strictly without auto-code collisions
+        // 4. Resolve or create course/subject safely without unique constraint crashes
         const inferredSemTag: string | null = normalizeSemesterTag(term.name || row.term_name) || null;
         const cleanDept = row.department ? String(row.department).trim().slice(0, 120) : null;
-        let sub = findMatchingSubjectStrict(subjects, {
+        const sub = await resolveOrCreateSubjectSafe({
           explicitCode: row.subject_code,
           subjectName: row.subject_name,
           classId: cls.id,
           department: cleanDept,
+          creditUnits: row.credit_units,
+          semesterTag: inferredSemTag,
         });
-        if (!sub) {
-          const subId = newId('sub');
-          const safeSubName = (row.subject_name || row.subject_code).slice(0, 200);
-          const safeSubCode = (
-            row.subject_code || generateUniqueSubjectCode(safeSubName, subjects)
-          ).slice(0, 32);
-          await dualWrite(
-            `INSERT INTO subjects (
-               id, school_id, name, code, class_id, department, credit_units, course_type, semester_tag, status, is_deleted, created_at, updated_at
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,'CORE',$8,'ACTIVE',0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
-            `INSERT INTO subjects (
-               id, school_id, name, code, class_id, department, credit_units, course_type, semester_tag, status, is_deleted, created_at, updated_at
-             ) VALUES (?,?,?,?,?,?,?,'CORE',?,'ACTIVE',0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
-            [subId, schoolId, safeSubName, safeSubCode, cls.id, cleanDept, row.credit_units, inferredSemTag]
-          );
-          sub = {
-            id: subId,
-            name: safeSubName,
-            code: safeSubCode,
-            class_id: cls.id,
-            department: cleanDept,
-            credit_units: row.credit_units,
-            semester_tag: inferredSemTag,
-          };
-          subjects.push(sub);
-          subjectsCreated += 1;
-        }
 
-        // 5. Record course/subject registration (REGULAR for current active session, HISTORICAL for previous years)
-        const regId = newId('creg');
-        const regType = isCurrentSession ? 'REGULAR' : 'HISTORICAL';
-        await dualWrite(
-          `INSERT INTO student_course_registrations (
-             id, school_id, student_id, academic_session_id, term_id, class_id, subject_id,
-             credit_units_snapshot, registration_type, status, registered_by, created_at, updated_at
-           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'APPROVED',$10,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
-           ON CONFLICT (school_id, student_id, academic_session_id, term_id, subject_id) DO UPDATE SET
-             class_id = EXCLUDED.class_id,
-             credit_units_snapshot = EXCLUDED.credit_units_snapshot,
-             status = 'APPROVED',
-             updated_at = CURRENT_TIMESTAMP`,
-          `INSERT INTO student_course_registrations (
-             id, school_id, student_id, academic_session_id, term_id, class_id, subject_id,
-             credit_units_snapshot, registration_type, status, registered_by, created_at, updated_at
-           ) VALUES (?,?,?,?,?,?,?,?,?,'APPROVED',?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
-           ON CONFLICT(school_id, student_id, academic_session_id, term_id, subject_id) DO UPDATE SET
-             class_id = excluded.class_id,
-             credit_units_snapshot = excluded.credit_units_snapshot,
-             status = 'APPROVED',
-             updated_at = CURRENT_TIMESTAMP`,
-          [regId, schoolId, row.student_id, ses.id, term.id, cls.id, sub.id, row.credit_units, regType, actorId]
-        );
-        registrationsSaved += 1;
+        // 5. Stage course/subject registration for batched UPSERT
+        pendingRegistrations.push({
+          id: newId('creg'),
+          school_id: schoolId,
+          student_id: row.student_id,
+          academic_session_id: ses.id,
+          term_id: term.id,
+          class_id: cls.id,
+          subject_id: sub.id,
+          credit_units_snapshot: row.credit_units,
+          registration_type: isCurrentSession ? 'REGULAR' : 'HISTORICAL',
+          status: 'APPROVED',
+          registered_by: actorId,
+        });
 
-        // 6. Anchor immutable enrollment class mapping for historical sessions (NEVER mutating students.class_id!)
+        // 6. Stage immutable enrollment class mapping for historical sessions (NEVER mutating students.class_id!)
         const histKey = `${row.student_id}::${ses.id}`;
-        if (!historyRecorded.has(histKey) && (!isCurrentSession || row.student_current_class_id !== cls.id)) {
-          const existingHist = await dbGet(
-            `SELECT id FROM student_enrollment_history
-             WHERE school_id = $1 AND student_id = $2 AND academic_session_id = $3
-               AND outcome != 'ROLLED_BACK' LIMIT 1`,
-            `SELECT id FROM student_enrollment_history
-             WHERE school_id = ? AND student_id = ? AND academic_session_id = ?
-               AND outcome != 'ROLLED_BACK' LIMIT 1`,
-            [schoolId, row.student_id, ses.id]
-          );
-          if (!existingHist) {
-            const histId = newId('enrh');
-            const histOutcome = isCurrentSession ? 'ENROLLED' : 'HISTORICAL_IMPORT';
-            const histRemark = isCurrentSession
-              ? 'Current session bulk result upload'
-              : 'Historical backlog onboarding import';
-            await dualWrite(
-              `INSERT INTO student_enrollment_history (
-                 id, school_id, student_id, academic_session_id, session_name, class_id, class_name,
-                 class_arm_id, class_arm_name, previous_status, new_status, outcome, remarks, recorded_by, created_at
-               ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'ACTIVE','ACTIVE',$10,$11,$12,CURRENT_TIMESTAMP)`,
-              `INSERT INTO student_enrollment_history (
-                 id, school_id, student_id, academic_session_id, session_name, class_id, class_name,
-                 class_arm_id, class_arm_name, previous_status, new_status, outcome, remarks, recorded_by, created_at
-               ) VALUES (?,?,?,?,?,?,?,?,?,'ACTIVE','ACTIVE',?,?,?,CURRENT_TIMESTAMP)`,
-              [
-                histId,
-                schoolId,
-                row.student_id,
-                ses.id,
-                ses.name,
-                cls.id,
-                cls.name,
-                row.student_current_arm_id || null,
-                cleanDept || row.student_current_arm_name || null,
-                histOutcome,
-                histRemark,
-                actorId,
-              ]
-            );
-          }
-          historyRecorded.add(histKey);
+        if (!historyCandidates.has(histKey) && (!isCurrentSession || row.student_current_class_id !== cls.id)) {
+          historyCandidates.set(histKey, {
+            student_id: row.student_id,
+            session_id: ses.id,
+            session_name: ses.name,
+            class_id: cls.id,
+            class_name: cls.name,
+            class_arm_id: row.student_current_arm_id || null,
+            class_arm_name: cleanDept || row.student_current_arm_name || null,
+            is_current_session: isCurrentSession,
+          });
         }
 
-        // 7. If scores are provided, upsert examination + student_scores cleanly
+        // 7. If scores are provided, resolve examination + stage student_scores for batched UPSERT
         if (row.has_score && row.total_score !== null) {
           const exKey = `${ses.id}::${term.id}::${cls.id}`;
           let examId = examCache.get(exKey);
@@ -2064,54 +2586,23 @@ courseAndBacklogRouter.post(
             ? computeGpaGradeBand(row.total_score, instProfile.gradingMode)
             : computeGrade(row.total_score, 100, acadSettings.grading_scale);
 
-          const scoreId = newId('scr');
-          const scStatus = publishScores ? 'PUBLISHED' : 'DRAFT';
-          await dualWrite(
-            `INSERT INTO student_scores (
-               id, school_id, examination_id, student_id, class_id, subject_id, academic_session_id, term_id,
-               ca_score, exam_score, total_score, grade, grade_remark, status, entered_by, created_at, updated_at
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
-             ON CONFLICT (examination_id, student_id, subject_id) DO UPDATE SET
-               class_id = EXCLUDED.class_id,
-               ca_score = EXCLUDED.ca_score,
-               exam_score = EXCLUDED.exam_score,
-               total_score = EXCLUDED.total_score,
-               grade = EXCLUDED.grade,
-               grade_remark = EXCLUDED.grade_remark,
-               status = EXCLUDED.status,
-               updated_at = CURRENT_TIMESTAMP`,
-            `INSERT INTO student_scores (
-               id, school_id, examination_id, student_id, class_id, subject_id, academic_session_id, term_id,
-               ca_score, exam_score, total_score, grade, grade_remark, status, entered_by, created_at, updated_at
-             ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
-             ON CONFLICT(examination_id, student_id, subject_id) DO UPDATE SET
-               class_id = excluded.class_id,
-               ca_score = excluded.ca_score,
-               exam_score = excluded.exam_score,
-               total_score = excluded.total_score,
-               grade = excluded.grade,
-               grade_remark = excluded.grade_remark,
-               status = excluded.status,
-               updated_at = CURRENT_TIMESTAMP`,
-            [
-              scoreId,
-              schoolId,
-              examId,
-              row.student_id,
-              cls.id,
-              sub.id,
-              ses.id,
-              term.id,
-              row.ca_score ?? 0,
-              row.exam_score ?? row.total_score,
-              row.total_score,
-              gradeBand.grade,
-              gradeBand.remark,
-              scStatus,
-              actorId,
-            ]
-          );
-          scoresSaved += 1;
+          pendingScores.push({
+            id: newId('scr'),
+            school_id: schoolId,
+            examination_id: examId!,
+            student_id: row.student_id,
+            class_id: cls.id,
+            subject_id: sub.id,
+            academic_session_id: ses.id,
+            term_id: term.id,
+            ca_score: row.ca_score ?? 0,
+            exam_score: row.exam_score ?? row.total_score,
+            total_score: row.total_score,
+            grade: gradeBand.grade,
+            grade_remark: gradeBand.remark,
+            status: publishScores ? 'PUBLISHED' : 'DRAFT',
+            entered_by: actorId,
+          });
 
           // Track touched (session, term) and session for automatic report card generation
           const stKey = `${ses.id}::${term.id}`;
@@ -2125,7 +2616,102 @@ courseAndBacklogRouter.post(
         }
       }
 
+      // Phase B: Execute high-speed batched multi-row UPSERTs (cuts hundreds of sequential PG roundtrips to 2-5 queries!)
+      const registrationsSaved = await batchUpsertCourseRegistrations(pendingRegistrations);
+      const scoresSaved = await batchUpsertStudentScores(pendingScores);
+
+      // Phase C: Batch-record missing enrollment history entries (non-fatal)
+      if (historyCandidates.size > 0) {
+        try {
+          const histSessions = Array.from(new Set(Array.from(historyCandidates.values()).map((h) => h.session_id)));
+          const existingHistKeys = new Set<string>();
+          for (const hSesId of histSessions) {
+            const existingRows = await dbAll(
+              `SELECT student_id FROM student_enrollment_history
+               WHERE school_id = $1 AND academic_session_id = $2 AND outcome != 'ROLLED_BACK'`,
+              `SELECT student_id FROM student_enrollment_history
+               WHERE school_id = ? AND academic_session_id = ? AND outcome != 'ROLLED_BACK'`,
+              [schoolId, hSesId]
+            );
+            for (const er of existingRows) {
+              existingHistKeys.add(`${er.student_id}::${hSesId}`);
+            }
+          }
+          const toInsertHist = Array.from(historyCandidates.entries())
+            .filter(([k]) => !existingHistKeys.has(k))
+            .map(([, v]) => v);
+          if (toInsertHist.length > 0) {
+            const pool = getPgPool();
+            const preparedHist = toInsertHist.map((h) => ({
+              id: newId('enrh'),
+              school_id: schoolId,
+              student_id: h.student_id,
+              academic_session_id: h.session_id,
+              session_name: h.session_name,
+              class_id: h.class_id,
+              class_name: h.class_name,
+              class_arm_id: h.class_arm_id,
+              class_arm_name: h.class_arm_name,
+              outcome: h.is_current_session ? 'ENROLLED' : 'HISTORICAL_IMPORT',
+              remarks: h.is_current_session ? 'Current session bulk result upload' : 'Historical backlog onboarding import',
+              recorded_by: actorId,
+            }));
+            if (pool) {
+              const CHUNK = 50;
+              for (let i = 0; i < preparedHist.length; i += CHUNK) {
+                const slice = preparedHist.slice(i, i + CHUNK);
+                const valuesSql: string[] = [];
+                const params: any[] = [];
+                slice.forEach((h, idx) => {
+                  const base = idx * 12;
+                  valuesSql.push(
+                    `($${base + 1},$${base + 2},$${base + 3},$${base + 4},$${base + 5},$${base + 6},$${base + 7},$${base + 8},$${base + 9},'ACTIVE','ACTIVE',$${base + 10},$${base + 11},$${base + 12},CURRENT_TIMESTAMP)`
+                  );
+                  params.push(
+                    h.id, h.school_id, h.student_id, h.academic_session_id, h.session_name,
+                    h.class_id, h.class_name, h.class_arm_id, h.class_arm_name,
+                    h.outcome, h.remarks, h.recorded_by
+                  );
+                });
+                await queryPg(
+                  `INSERT INTO student_enrollment_history (
+                     id, school_id, student_id, academic_session_id, session_name, class_id, class_name,
+                     class_arm_id, class_arm_name, previous_status, new_status, outcome, remarks, recorded_by, created_at
+                   ) VALUES ${valuesSql.join(',')}`,
+                  params
+                );
+              }
+            }
+            try {
+              const stmt = cacheDb.prepare(
+                `INSERT INTO student_enrollment_history (
+                   id, school_id, student_id, academic_session_id, session_name, class_id, class_name,
+                   class_arm_id, class_arm_name, previous_status, new_status, outcome, remarks, recorded_by, created_at
+                 ) VALUES (?,?,?,?,?,?,?,?,?,'ACTIVE','ACTIVE',?,?,?,CURRENT_TIMESTAMP)`
+              );
+              cacheDb.exec('BEGIN TRANSACTION;');
+              try {
+                for (const h of preparedHist) {
+                  stmt.run(
+                    h.id, h.school_id, h.student_id, h.academic_session_id, h.session_name,
+                    h.class_id, h.class_name, h.class_arm_id, h.class_arm_name,
+                    h.outcome, h.remarks, h.recorded_by
+                  );
+                }
+                cacheDb.exec('COMMIT;');
+              } catch {
+                try { cacheDb.exec('ROLLBACK;'); } catch {}
+              }
+            } catch {}
+          }
+        } catch (histErr: any) {
+          console.warn('[Bulk Results Enrollment History Notice]', histErr?.message);
+        }
+      }
+
       // 8. Auto-compile Term/Semester Report Cards & Full-Session Cumulative Report Cards when enabled
+      //    Optimized with bulk reads + batched upserts + parallel isolated snapshot compilation so
+      //    scores are ALWAYS saved cleanly even on large multi-student uploads!
       let termReportsGenerated = 0;
       let sessionReportsGenerated = 0;
 
@@ -2134,245 +2720,254 @@ courseAndBacklogRouter.post(
 
         // 8a. Generate/update Term/Semester Report Cards for every touched (session, term)
         for (const [, entry] of touchedSessionTerms) {
-          const { sessionId, termId, examId } = entry;
-          // Gather all students who have scores in this (session, term) so class positions are accurate
-          const scoredStudents = await dbAll(
-            `SELECT DISTINCT s.id, s.class_id, s.class_name
-             FROM student_scores ss
-             JOIN students s ON ss.student_id = s.id
-             WHERE ss.school_id = $1 AND ss.academic_session_id = $2 AND ss.term_id = $3
-               AND (s.is_deleted = 0 OR s.is_deleted IS NULL)`,
-            `SELECT DISTINCT s.id, s.class_id, s.class_name
-             FROM student_scores ss
-             JOIN students s ON ss.student_id = s.id
-             WHERE ss.school_id = ? AND ss.academic_session_id = ? AND ss.term_id = ?
-               AND (s.is_deleted = 0 OR s.is_deleted IS NULL)`,
-            [schoolId, sessionId, termId]
-          );
+          try {
+            const { sessionId, termId, examId } = entry;
+            // Single query fetches all scores + student base class info for this (session, term)
+            const [allTermScores, sessionHistRows] = await Promise.all([
+              dbAll(
+                `SELECT ss.student_id, ss.class_id as score_class_id, ss.total_score,
+                        COALESCE(ex.total_max_score, 100) as total_max_score,
+                        s.class_id as student_class_id
+                 FROM student_scores ss
+                 JOIN students s ON ss.student_id = s.id
+                 LEFT JOIN examinations ex ON ss.examination_id = ex.id
+                 WHERE ss.school_id = $1 AND ss.academic_session_id = $2 AND ss.term_id = $3
+                   AND (s.is_deleted = 0 OR s.is_deleted IS NULL)`,
+                `SELECT ss.student_id, ss.class_id as score_class_id, ss.total_score,
+                        COALESCE(ex.total_max_score, 100) as total_max_score,
+                        s.class_id as student_class_id
+                 FROM student_scores ss
+                 JOIN students s ON ss.student_id = s.id
+                 LEFT JOIN examinations ex ON ss.examination_id = ex.id
+                 WHERE ss.school_id = ? AND ss.academic_session_id = ? AND ss.term_id = ?
+                   AND (s.is_deleted = 0 OR s.is_deleted IS NULL)`,
+                [schoolId, sessionId, termId]
+              ),
+              dbAll(
+                `SELECT student_id, class_id FROM student_enrollment_history
+                 WHERE school_id = $1 AND academic_session_id = $2 AND outcome != 'ROLLED_BACK'
+                 ORDER BY created_at DESC`,
+                `SELECT student_id, class_id FROM student_enrollment_history
+                 WHERE school_id = ? AND academic_session_id = ? AND outcome != 'ROLLED_BACK'
+                 ORDER BY created_at DESC`,
+                [schoolId, sessionId]
+              ),
+            ]);
 
-          const computed: Array<{
-            studentId: string;
-            histClassId: string | null;
-            totalScore: number;
-            averageScore: number;
-            subjectsCount: number;
-          }> = [];
+            const histClassByStudent = new Map<string, string>();
+            for (const h of sessionHistRows) {
+              if (h.class_id && !histClassByStudent.has(h.student_id)) {
+                histClassByStudent.set(h.student_id, h.class_id);
+              }
+            }
 
-          for (const stu of scoredStudents) {
-            const histCls = await resolveHistoricalStudentClass(schoolId, stu.id, sessionId, stu);
-            const stuScores = await dbAll(
-              `SELECT ss.total_score, COALESCE(ex.total_max_score, 100) as total_max_score
-               FROM student_scores ss
-               LEFT JOIN examinations ex ON ss.examination_id = ex.id
-               WHERE ss.school_id = $1 AND ss.student_id = $2 AND ss.academic_session_id = $3 AND ss.term_id = $4`,
-              `SELECT ss.total_score, COALESCE(ex.total_max_score, 100) as total_max_score
-               FROM student_scores ss
-               LEFT JOIN examinations ex ON ss.examination_id = ex.id
-               WHERE ss.school_id = ? AND ss.student_id = ? AND ss.academic_session_id = ? AND ss.term_id = ?`,
-              [schoolId, stu.id, sessionId, termId]
-            );
-            const valid = stuScores.filter((s) => s.total_score !== null && s.total_score !== undefined);
-            if (valid.length === 0) continue;
-            const totalScore = Math.round(valid.reduce((acc, s) => acc + Number(s.total_score || 0), 0) * 100) / 100;
-            const pctSum = valid.reduce((acc, s) => {
-              const max = Number(s.total_max_score) > 0 ? Number(s.total_max_score) : 100;
-              return acc + (Number(s.total_score) / max) * 100;
-            }, 0);
-            const averageScore = Math.round((pctSum / valid.length) * 100) / 100;
-            computed.push({
-              studentId: stu.id,
-              histClassId: histCls.class_id || stu.class_id || null,
-              totalScore,
-              averageScore,
-              subjectsCount: valid.length,
-            });
+            const scoresByStudent = new Map<string, { classId: string | null; rows: Array<{ total_score: number; total_max_score: number }> }>();
+            for (const sc of allTermScores) {
+              if (sc.total_score === null || sc.total_score === undefined) continue;
+              if (!scoresByStudent.has(sc.student_id)) {
+                const resolvedClsId = histClassByStudent.get(sc.student_id) || sc.score_class_id || sc.student_class_id || null;
+                scoresByStudent.set(sc.student_id, { classId: resolvedClsId, rows: [] });
+              }
+              scoresByStudent.get(sc.student_id)!.rows.push({
+                total_score: Number(sc.total_score || 0),
+                total_max_score: Number(sc.total_max_score) > 0 ? Number(sc.total_max_score) : 100,
+              });
+            }
+
+            const computed: Array<{
+              studentId: string;
+              histClassId: string | null;
+              totalScore: number;
+              averageScore: number;
+              subjectsCount: number;
+            }> = [];
+
+            for (const [studentId, bundle] of scoresByStudent) {
+              if (bundle.rows.length === 0) continue;
+              const totalScore = Math.round(bundle.rows.reduce((acc, s) => acc + s.total_score, 0) * 100) / 100;
+              const pctSum = bundle.rows.reduce((acc, s) => acc + (s.total_score / s.total_max_score) * 100, 0);
+              const averageScore = Math.round((pctSum / bundle.rows.length) * 100) / 100;
+              computed.push({
+                studentId,
+                histClassId: bundle.classId,
+                totalScore,
+                averageScore,
+                subjectsCount: bundle.rows.length,
+              });
+            }
+
+            const byClass = new Map<string, typeof computed>();
+            for (const item of computed) {
+              const key = item.histClassId || 'UNASSIGNED';
+              if (!byClass.has(key)) byClass.set(key, []);
+              byClass.get(key)!.push(item);
+            }
+
+            const rcSummaries: ReportCardSummaryBatchRow[] = [];
+            for (const [, group] of byClass) {
+              const sorted = [...group].sort((a, b) => b.averageScore - a.averageScore);
+              const classSize = sorted.length;
+              for (let idx = 0; idx < sorted.length; idx++) {
+                const item = sorted[idx];
+                const position = idx > 0 && item.averageScore === sorted[idx - 1].averageScore ? idx : idx + 1;
+                rcSummaries.push({
+                  id: newId('rc'),
+                  school_id: schoolId,
+                  student_id: item.studentId,
+                  class_id: item.histClassId,
+                  academic_session_id: sessionId,
+                  term_id: termId,
+                  examination_id: examId,
+                  status: rcStatus,
+                  total_score: item.totalScore,
+                  average_score: item.averageScore,
+                  subjects_count: item.subjectsCount,
+                  class_position: position,
+                  class_size: classSize,
+                  verification_code: `RC-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+                  created_by: actorId,
+                  published_by: publishScores ? actorId : null,
+                });
+              }
+            }
+
+            await batchUpsertReportCardSummaries(rcSummaries, publishScores);
+            termReportsGenerated += rcSummaries.length;
+
+            // Compile & store term snapshot JSON in parallel batches of 6 (only for students touched in this upload)
+            if (publishScores) {
+              const snapshotTargets = rcSummaries.filter((r) => entry.studentIds.has(r.student_id));
+              const CONCURRENCY = 6;
+              for (let i = 0; i < snapshotTargets.length; i += CONCURRENCY) {
+                const slice = snapshotTargets.slice(i, i + CONCURRENCY);
+                await Promise.allSettled(
+                  slice.map(async (item) => {
+                    const compiledTerm = await compileTermReportCard(schoolId, item.student_id, sessionId, termId, {
+                      onlyPublished: false,
+                      visibilityRole: 'ADMIN',
+                      forceLive: true,
+                    });
+                    if (compiledTerm?.reportCard?.breakdown) {
+                      const bd = compiledTerm.reportCard.breakdown;
+                      await dualWrite(
+                        `UPDATE report_cards
+                         SET snapshot_json = $1, attendance_summary_json = $2, behaviour_summary_json = $3, updated_at = CURRENT_TIMESTAMP
+                         WHERE school_id = $4 AND student_id = $5 AND academic_session_id = $6 AND term_id = $7`,
+                        `UPDATE report_cards
+                         SET snapshot_json = ?, attendance_summary_json = ?, behaviour_summary_json = ?, updated_at = CURRENT_TIMESTAMP
+                         WHERE school_id = ? AND student_id = ? AND academic_session_id = ? AND term_id = ?`,
+                        [
+                          JSON.stringify(bd),
+                          JSON.stringify(bd.attendance_summary || {}),
+                          JSON.stringify(bd.behaviour_summary || {}),
+                          schoolId,
+                          item.student_id,
+                          sessionId,
+                          termId,
+                        ]
+                      );
+                    }
+                  })
+                );
+              }
+            }
+          } catch (termRcErr: any) {
+            console.warn('[Bulk Results Term Report Auto-Compile Notice]', termRcErr?.message);
           }
+        }
 
-          const byClass = new Map<string, typeof computed>();
-          for (const item of computed) {
-            const key = item.histClassId || 'UNASSIGNED';
-            if (!byClass.has(key)) byClass.set(key, []);
-            byClass.get(key)!.push(item);
-          }
-
-          for (const [, group] of byClass) {
-            const sorted = [...group].sort((a, b) => b.averageScore - a.averageScore);
-            const classSize = sorted.length;
-            for (let idx = 0; idx < sorted.length; idx++) {
-              const item = sorted[idx];
-              const position = idx > 0 && item.averageScore === sorted[idx - 1].averageScore ? idx : idx + 1;
-              const rcId = newId('rc');
-              const verCode = `RC-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-
-              await dualWrite(
-                `INSERT INTO report_cards (
-                   id, school_id, student_id, class_id, academic_session_id, term_id, examination_id,
-                   status, total_score, average_score, subjects_count, class_position, class_size,
-                   verification_code, created_by, published_by, published_at, created_at, updated_at
-                 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,${publishScores ? 'CURRENT_TIMESTAMP' : 'NULL'},CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
-                 ON CONFLICT (school_id, student_id, academic_session_id, term_id) DO UPDATE SET
-                   class_id = EXCLUDED.class_id,
-                   examination_id = COALESCE(EXCLUDED.examination_id, report_cards.examination_id),
-                   status = CASE WHEN $8 = 'PUBLISHED' THEN 'PUBLISHED' ELSE report_cards.status END,
-                   total_score = EXCLUDED.total_score,
-                   average_score = EXCLUDED.average_score,
-                   subjects_count = EXCLUDED.subjects_count,
-                   class_position = EXCLUDED.class_position,
-                   class_size = EXCLUDED.class_size,
-                   published_by = COALESCE(report_cards.published_by, EXCLUDED.published_by),
-                   published_at = COALESCE(report_cards.published_at, EXCLUDED.published_at),
-                   updated_at = CURRENT_TIMESTAMP`,
-                `INSERT INTO report_cards (
-                   id, school_id, student_id, class_id, academic_session_id, term_id, examination_id,
-                   status, total_score, average_score, subjects_count, class_position, class_size,
-                   verification_code, created_by, published_by, published_at, created_at, updated_at
-                 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,${publishScores ? 'CURRENT_TIMESTAMP' : 'NULL'},CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
-                 ON CONFLICT(school_id, student_id, academic_session_id, term_id) DO UPDATE SET
-                   class_id = excluded.class_id,
-                   examination_id = COALESCE(excluded.examination_id, report_cards.examination_id),
-                   status = CASE WHEN excluded.status = 'PUBLISHED' THEN 'PUBLISHED' ELSE report_cards.status END,
-                   total_score = excluded.total_score,
-                   average_score = excluded.average_score,
-                   subjects_count = excluded.subjects_count,
-                   class_position = excluded.class_position,
-                   class_size = excluded.class_size,
-                   published_by = COALESCE(report_cards.published_by, excluded.published_by),
-                   published_at = COALESCE(report_cards.published_at, excluded.published_at),
-                   updated_at = CURRENT_TIMESTAMP`,
-                [
-                  rcId,
-                  schoolId,
-                  item.studentId,
-                  item.histClassId,
-                  sessionId,
-                  termId,
-                  examId,
-                  rcStatus,
-                  item.totalScore,
-                  item.averageScore,
-                  item.subjectsCount,
-                  position,
-                  classSize,
-                  verCode,
-                  actorId,
-                  publishScores ? actorId : null,
-                ]
-              );
-
-              if (publishScores) {
-                const compiledTerm = await compileTermReportCard(schoolId, item.studentId, sessionId, termId, {
+        // 8b. Generate/update Full-Session Cumulative Report Cards in parallel batches of 6 (error-isolated)
+        for (const [sessionId, studentIdSet] of touchedSessions) {
+          const studentList = Array.from(studentIdSet);
+          const CONCURRENCY = 6;
+          for (let i = 0; i < studentList.length; i += CONCURRENCY) {
+            const slice = studentList.slice(i, i + CONCURRENCY);
+            const settled = await Promise.allSettled(
+              slice.map(async (studentId) => {
+                const compiled = await compileSessionReportCard(schoolId, studentId, sessionId, {
                   onlyPublished: false,
                   visibilityRole: 'ADMIN',
                   forceLive: true,
                 });
-                if (compiledTerm?.reportCard?.breakdown) {
-                  const bd = compiledTerm.reportCard.breakdown;
-                  await dualWrite(
-                    `UPDATE report_cards
-                     SET snapshot_json = $1, attendance_summary_json = $2, behaviour_summary_json = $3, updated_at = CURRENT_TIMESTAMP
-                     WHERE school_id = $4 AND student_id = $5 AND academic_session_id = $6 AND term_id = $7`,
-                    `UPDATE report_cards
-                     SET snapshot_json = ?, attendance_summary_json = ?, behaviour_summary_json = ?, updated_at = CURRENT_TIMESTAMP
-                     WHERE school_id = ? AND student_id = ? AND academic_session_id = ? AND term_id = ?`,
-                    [
-                      JSON.stringify(bd),
-                      JSON.stringify(bd.attendance_summary || {}),
-                      JSON.stringify(bd.behaviour_summary || {}),
-                      schoolId,
-                      item.studentId,
-                      sessionId,
-                      termId,
-                    ]
-                  );
-                }
-              }
-              termReportsGenerated += 1;
-            }
-          }
-        }
+                if (!compiled?.reportCard?.breakdown) return false;
+                const bd = compiled.reportCard.breakdown;
+                const srcId = newId('src');
+                const verCode = `SRC-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+                const histClassId = compiled.reportCard.class_id || null;
 
-        // 8b. Generate/update Full-Session Cumulative Report Cards for every touched session
-        for (const [sessionId, studentIdSet] of touchedSessions) {
-          for (const studentId of studentIdSet) {
-            const compiled = await compileSessionReportCard(schoolId, studentId, sessionId, {
-              onlyPublished: false,
-              visibilityRole: 'ADMIN',
-              forceLive: true,
-            });
-            if (!compiled?.reportCard?.breakdown) continue;
-            const bd = compiled.reportCard.breakdown;
-            const srcId = newId('src');
-            const verCode = `SRC-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-            const histClassId = compiled.reportCard.class_id || null;
-
-            await dualWrite(
-              `INSERT INTO session_report_cards (
-                 id, school_id, student_id, class_id, academic_session_id,
-                 status, total_score, average_score, subjects_count, terms_count,
-                 class_position, class_size, promotion_status, term_averages_json,
-                 attendance_summary_json, behaviour_summary_json, teacher_remark, verification_code,
-                 snapshot_json, created_by, published_by, published_at, created_at, updated_at
-               ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,${publishScores ? 'CURRENT_TIMESTAMP' : 'NULL'},CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
-               ON CONFLICT (school_id, student_id, academic_session_id) DO UPDATE SET
-                 class_id = EXCLUDED.class_id,
-                 status = CASE WHEN $6 = 'PUBLISHED' THEN 'PUBLISHED' ELSE session_report_cards.status END,
-                 total_score = EXCLUDED.total_score,
-                 average_score = EXCLUDED.average_score,
-                 subjects_count = EXCLUDED.subjects_count,
-                 terms_count = EXCLUDED.terms_count,
-                 class_position = EXCLUDED.class_position,
-                 class_size = EXCLUDED.class_size,
-                 term_averages_json = EXCLUDED.term_averages_json,
-                 snapshot_json = CASE WHEN $6 = 'PUBLISHED' THEN EXCLUDED.snapshot_json ELSE session_report_cards.snapshot_json END,
-                 published_by = COALESCE(session_report_cards.published_by, EXCLUDED.published_by),
-                 published_at = COALESCE(session_report_cards.published_at, EXCLUDED.published_at),
-                 updated_at = CURRENT_TIMESTAMP`,
-              `INSERT INTO session_report_cards (
-                 id, school_id, student_id, class_id, academic_session_id,
-                 status, total_score, average_score, subjects_count, terms_count,
-                 class_position, class_size, promotion_status, term_averages_json,
-                 attendance_summary_json, behaviour_summary_json, teacher_remark, verification_code,
-                 snapshot_json, created_by, published_by, published_at, created_at, updated_at
-               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,${publishScores ? 'CURRENT_TIMESTAMP' : 'NULL'},CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
-               ON CONFLICT(school_id, student_id, academic_session_id) DO UPDATE SET
-                 class_id = excluded.class_id,
-                 status = CASE WHEN excluded.status = 'PUBLISHED' THEN 'PUBLISHED' ELSE session_report_cards.status END,
-                 total_score = excluded.total_score,
-                 average_score = excluded.average_score,
-                 subjects_count = excluded.subjects_count,
-                 terms_count = excluded.terms_count,
-                 class_position = excluded.class_position,
-                 class_size = excluded.class_size,
-                 term_averages_json = excluded.term_averages_json,
-                 snapshot_json = CASE WHEN excluded.status = 'PUBLISHED' THEN excluded.snapshot_json ELSE session_report_cards.snapshot_json END,
-                 published_by = COALESCE(session_report_cards.published_by, excluded.published_by),
-                 published_at = COALESCE(session_report_cards.published_at, excluded.published_at),
-                 updated_at = CURRENT_TIMESTAMP`,
-              [
-                srcId,
-                schoolId,
-                studentId,
-                histClassId,
-                sessionId,
-                rcStatus,
-                bd.total_score,
-                bd.average_score,
-                bd.subjects_count,
-                bd.terms_count,
-                bd.class_position,
-                bd.class_size,
-                bd.promotion_status || 'PENDING',
-                JSON.stringify(bd.term_averages || []),
-                JSON.stringify(bd.attendance_summary || {}),
-                JSON.stringify(bd.behaviour_summary || {}),
-                bd.teacher_remark || null,
-                verCode,
-                publishScores ? JSON.stringify(bd) : null,
-                actorId,
-                publishScores ? actorId : null,
-              ]
+                await dualWrite(
+                  `INSERT INTO session_report_cards (
+                     id, school_id, student_id, class_id, academic_session_id,
+                     status, total_score, average_score, subjects_count, terms_count,
+                     class_position, class_size, promotion_status, term_averages_json,
+                     attendance_summary_json, behaviour_summary_json, teacher_remark, verification_code,
+                     snapshot_json, created_by, published_by, published_at, created_at, updated_at
+                   ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,${publishScores ? 'CURRENT_TIMESTAMP' : 'NULL'},CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+                   ON CONFLICT (school_id, student_id, academic_session_id) DO UPDATE SET
+                     class_id = EXCLUDED.class_id,
+                     status = CASE WHEN $6 = 'PUBLISHED' THEN 'PUBLISHED' ELSE session_report_cards.status END,
+                     total_score = EXCLUDED.total_score,
+                     average_score = EXCLUDED.average_score,
+                     subjects_count = EXCLUDED.subjects_count,
+                     terms_count = EXCLUDED.terms_count,
+                     class_position = EXCLUDED.class_position,
+                     class_size = EXCLUDED.class_size,
+                     term_averages_json = EXCLUDED.term_averages_json,
+                     snapshot_json = CASE WHEN $6 = 'PUBLISHED' THEN EXCLUDED.snapshot_json ELSE session_report_cards.snapshot_json END,
+                     published_by = COALESCE(session_report_cards.published_by, EXCLUDED.published_by),
+                     published_at = COALESCE(session_report_cards.published_at, EXCLUDED.published_at),
+                     updated_at = CURRENT_TIMESTAMP`,
+                  `INSERT INTO session_report_cards (
+                     id, school_id, student_id, class_id, academic_session_id,
+                     status, total_score, average_score, subjects_count, terms_count,
+                     class_position, class_size, promotion_status, term_averages_json,
+                     attendance_summary_json, behaviour_summary_json, teacher_remark, verification_code,
+                     snapshot_json, created_by, published_by, published_at, created_at, updated_at
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,${publishScores ? 'CURRENT_TIMESTAMP' : 'NULL'},CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+                   ON CONFLICT(school_id, student_id, academic_session_id) DO UPDATE SET
+                     class_id = excluded.class_id,
+                     status = CASE WHEN excluded.status = 'PUBLISHED' THEN 'PUBLISHED' ELSE session_report_cards.status END,
+                     total_score = excluded.total_score,
+                     average_score = excluded.average_score,
+                     subjects_count = excluded.subjects_count,
+                     terms_count = excluded.terms_count,
+                     class_position = excluded.class_position,
+                     class_size = excluded.class_size,
+                     term_averages_json = excluded.term_averages_json,
+                     snapshot_json = CASE WHEN excluded.status = 'PUBLISHED' THEN excluded.snapshot_json ELSE session_report_cards.snapshot_json END,
+                     published_by = COALESCE(session_report_cards.published_by, excluded.published_by),
+                     published_at = COALESCE(session_report_cards.published_at, excluded.published_at),
+                     updated_at = CURRENT_TIMESTAMP`,
+                  [
+                    srcId,
+                    schoolId,
+                    studentId,
+                    histClassId,
+                    sessionId,
+                    rcStatus,
+                    bd.total_score,
+                    bd.average_score,
+                    bd.subjects_count,
+                    bd.terms_count,
+                    bd.class_position,
+                    bd.class_size,
+                    bd.promotion_status || 'PENDING',
+                    JSON.stringify(bd.term_averages || []),
+                    JSON.stringify(bd.attendance_summary || {}),
+                    JSON.stringify(bd.behaviour_summary || {}),
+                    bd.teacher_remark || null,
+                    verCode,
+                    publishScores ? JSON.stringify(bd) : null,
+                    actorId,
+                    publishScores ? actorId : null,
+                  ]
+                );
+                return true;
+              })
             );
-            sessionReportsGenerated += 1;
+            for (const s of settled) {
+              if (s.status === 'fulfilled' && s.value) sessionReportsGenerated += 1;
+            }
           }
         }
       }

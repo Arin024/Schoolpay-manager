@@ -1,6 +1,6 @@
 import express from 'express';
 import crypto from 'node:crypto';
-import { db, getPgPool, isPgConnected } from './db.ts';
+import { cacheDb, db, getPgPool, isPgConnected, queryPg } from './db.ts';
 import {
   requireAuth,
   requireTenant,
@@ -25,8 +25,7 @@ import {
   getSchoolAcademicSettings,
 } from './accessControl.ts';
 import { wrapRouterAsync, sanitizeCsvCell, safeClientError } from './securityUtils.ts';
-import { issueOfficialReceipt } from './paymentRoutes.ts';
-import { generateInternalPaymentReference } from './paymentService.ts';
+import { generateInternalPaymentReference, generateReceiptNumber } from './paymentService.ts';
 
 export const financeRouter = express.Router();
 wrapRouterAsync(financeRouter);
@@ -1884,7 +1883,7 @@ financeRouter.post(
   requireAuth,
   requireTenant,
   requireRole(FINANCIAL_ADMIN_ROLES),
-  (req: AuthenticatedRequest, res) => {
+  async (req: AuthenticatedRequest, res) => {
     const schoolId = req.targetSchoolId!;
     const {
       rows,
@@ -1904,8 +1903,8 @@ financeRouter.post(
     if (!Array.isArray(rows) || rows.length === 0) {
       return res.status(400).json({ error: 'NO_ROWS', message: 'Please provide at least one student payment row to import.' });
     }
-    if (rows.length > 500) {
-      return res.status(400).json({ error: 'TOO_MANY_ROWS', message: 'Maximum 500 payment rows per import batch.' });
+    if (rows.length > 1000) {
+      return res.status(400).json({ error: 'TOO_MANY_ROWS', message: 'Maximum 1,000 payment rows per import batch.' });
     }
 
     const validMethods = ['BANK_TRANSFER', 'POS', 'CASH', 'ONLINE', 'CHEQUE', 'OTHER'];
@@ -1913,11 +1912,149 @@ financeRouter.post(
       ? String(default_payment_method).toUpperCase()
       : 'BANK_TRANSFER';
 
-    const schoolRow = db.prepare(`SELECT slug FROM schools WHERE id = ?`).get(schoolId) as { slug: string } | undefined;
-    const slug = schoolRow?.slug || 'SCH';
+    const pool = getPgPool();
+    const runRead = async (pgSql: string, sqSql: string, params: any[]) => {
+      if (pool) {
+        const r = await queryPg(pgSql, params);
+        return r.rows;
+      }
+      return cacheDb.prepare(sqSql).all(...params) as any[];
+    };
+    const runDualWrite = async (pgSql: string, sqSql: string, params: any[]) => {
+      if (pool) {
+        await queryPg(pgSql, params);
+      }
+      try {
+        cacheDb.prepare(sqSql).run(...params);
+      } catch (sqErr) {
+        if (!pool) throw sqErr;
+      }
+    };
 
-    let invSeq = ((db.prepare(`SELECT COUNT(*) as c FROM invoices WHERE school_id = ?`).get(schoolId) as { c: number })?.c || 0);
-    let paySeq = ((db.prepare(`SELECT COUNT(*) as c FROM payments WHERE school_id = ?`).get(schoolId) as { c: number })?.c || 0);
+    // Preload school metadata, active students, categories, open invoices, and existing refs in parallel
+    const [schoolRows, allStudents, allCategories, existingPayRefs, existingInvNums, existingRcpNums, openInvoiceRows] =
+      await Promise.all([
+        runRead(`SELECT slug FROM schools WHERE id = $1 LIMIT 1`, `SELECT slug FROM schools WHERE id = ? LIMIT 1`, [schoolId]),
+        runRead(
+          `SELECT id, admission_number, full_name, class_id, academic_session_id
+           FROM students WHERE school_id = $1 AND (is_deleted = 0 OR is_deleted IS NULL)`,
+          `SELECT id, admission_number, full_name, class_id, academic_session_id
+           FROM students WHERE school_id = ? AND (is_deleted = 0 OR is_deleted IS NULL)`,
+          [schoolId]
+        ),
+        runRead(
+          `SELECT id, name FROM fee_categories WHERE school_id = $1`,
+          `SELECT id, name FROM fee_categories WHERE school_id = ?`,
+          [schoolId]
+        ),
+        runRead(
+          `SELECT payment_reference, internal_reference, provider_reference, status FROM payments WHERE school_id = $1`,
+          `SELECT payment_reference, internal_reference, provider_reference, status FROM payments WHERE school_id = ?`,
+          [schoolId]
+        ),
+        runRead(
+          `SELECT invoice_number FROM invoices WHERE school_id = $1`,
+          `SELECT invoice_number FROM invoices WHERE school_id = ?`,
+          [schoolId]
+        ),
+        runRead(
+          `SELECT receipt_number FROM receipts WHERE school_id = $1`,
+          `SELECT receipt_number FROM receipts WHERE school_id = ?`,
+          [schoolId]
+        ),
+        runRead(
+          `SELECT id, student_id, invoice_number, academic_session_id, term_id, total, amount_paid, balance, due_date, status, created_at
+           FROM invoices
+           WHERE school_id = $1 AND status NOT IN ('PAID', 'CANCELLED') AND balance > 0
+           ORDER BY created_at ASC`,
+          `SELECT id, student_id, invoice_number, academic_session_id, term_id, total, amount_paid, balance, due_date, status, created_at
+           FROM invoices
+           WHERE school_id = ? AND status NOT IN ('PAID', 'CANCELLED') AND balance > 0
+           ORDER BY created_at ASC`,
+          [schoolId]
+        ),
+      ]);
+
+    const slug = schoolRows[0]?.slug || 'SCH';
+
+    const stuById = new Map<string, any>();
+    const stuByAdm = new Map<string, any>();
+    const stuByName = new Map<string, any>();
+    for (const s of allStudents) {
+      stuById.set(s.id, s);
+      if (s.admission_number) stuByAdm.set(String(s.admission_number).trim().toLowerCase(), s);
+      if (s.full_name) stuByName.set(String(s.full_name).trim().replace(/\s+/g, ' ').toLowerCase(), s);
+    }
+
+    const catById = new Map<string, { id: string; name: string }>();
+    const catByName = new Map<string, { id: string; name: string }>();
+    for (const c of allCategories) {
+      catById.set(c.id, c);
+      if (c.name) catByName.set(String(c.name).trim().toLowerCase(), c);
+    }
+
+    const activeExternalRefs = new Set<string>();
+    const usedInternalRefs = new Set<string>();
+    for (const p of existingPayRefs) {
+      if (p.payment_reference) usedInternalRefs.add(String(p.payment_reference).trim());
+      if (p.internal_reference) usedInternalRefs.add(String(p.internal_reference).trim());
+      if (String(p.status || '').toUpperCase() !== 'CANCELLED') {
+        if (p.payment_reference) activeExternalRefs.add(String(p.payment_reference).trim());
+        if (p.provider_reference) activeExternalRefs.add(String(p.provider_reference).trim());
+      }
+    }
+
+    const usedInvoiceNumbers = new Set<string>(existingInvNums.map((x: any) => String(x.invoice_number || '').trim()).filter(Boolean));
+    const usedReceiptNumbers = new Set<string>(existingRcpNums.map((x: any) => String(x.receipt_number || '').trim()).filter(Boolean));
+
+    const openInvoicesByStudent = new Map<string, any[]>();
+    for (const inv of openInvoiceRows) {
+      if (!openInvoicesByStudent.has(inv.student_id)) openInvoicesByStudent.set(inv.student_id, []);
+      openInvoicesByStudent.get(inv.student_id)!.push({ ...inv });
+    }
+
+    let invSeq = usedInvoiceNumbers.size;
+    let paySeq = existingPayRefs.length;
+    let rcpSeq = usedReceiptNumbers.size;
+
+    const resolveOrCreateCategoryAsync = async (catIdArg?: string | null, catNameArg?: string | null): Promise<{ id: string | null; name: string }> => {
+      if (catIdArg && typeof catIdArg === 'string' && catById.has(catIdArg.trim())) {
+        const c = catById.get(catIdArg.trim())!;
+        return { id: c.id, name: c.name };
+      }
+      const cleanName = String(catNameArg || default_category_name || 'School Fees / Tuition').trim().slice(0, 120);
+      if (cleanName) {
+        const existing = catByName.get(cleanName.toLowerCase());
+        if (existing) return { id: existing.id, name: existing.name };
+
+        const newCatId = `cat_${crypto.randomBytes(8).toString('hex')}`;
+        try {
+          await runDualWrite(
+            `INSERT INTO fee_categories (id, school_id, name, description, status)
+             VALUES ($1, $2, $3, $4, 'ACTIVE')`,
+            `INSERT INTO fee_categories (id, school_id, name, description, status)
+             VALUES (?, ?, ?, ?, 'ACTIVE')`,
+            [newCatId, schoolId, cleanName, 'Custom school payment category']
+          );
+          const created = { id: newCatId, name: cleanName };
+          catById.set(newCatId, created);
+          catByName.set(cleanName.toLowerCase(), created);
+          return created;
+        } catch {
+          const fallback = await runRead(
+            `SELECT id, name FROM fee_categories WHERE school_id = $1 AND LOWER(name) = LOWER($2) LIMIT 1`,
+            `SELECT id, name FROM fee_categories WHERE school_id = ? AND LOWER(name) = LOWER(?) LIMIT 1`,
+            [schoolId, cleanName]
+          );
+          if (fallback[0]) {
+            catById.set(fallback[0].id, fallback[0]);
+            catByName.set(cleanName.toLowerCase(), fallback[0]);
+            return fallback[0];
+          }
+        }
+      }
+      return { id: null, name: cleanName || 'School Fees' };
+    };
 
     const results: Array<{
       rowNumber: number;
@@ -1952,18 +2089,16 @@ financeRouter.post(
         continue;
       }
 
-      // Resolve student strictly within school tenant
+      // Resolve student strictly within school tenant from authoritative preload
       let student: any = null;
-      if (r.student_id) {
-        student = db.prepare(`SELECT * FROM students WHERE id = ? AND school_id = ? AND (is_deleted = 0 OR is_deleted IS NULL)`).get(String(r.student_id).trim(), schoolId);
-      }
+      if (r.student_id) student = stuById.get(String(r.student_id).trim()) || null;
       if (!student && (r.admission_number || r.student_identifier)) {
-        const admCandidate = String(r.admission_number || r.student_identifier).trim();
-        student = db.prepare(`SELECT * FROM students WHERE school_id = ? AND LOWER(TRIM(admission_number)) = LOWER(TRIM(?)) AND (is_deleted = 0 OR is_deleted IS NULL)`).get(schoolId, admCandidate);
+        const admKey = String(r.admission_number || r.student_identifier).trim().toLowerCase();
+        student = stuByAdm.get(admKey) || null;
       }
       if (!student && (r.student_name || r.student_identifier)) {
-        const nameCandidate = String(r.student_name || r.student_identifier).trim();
-        student = db.prepare(`SELECT * FROM students WHERE school_id = ? AND LOWER(TRIM(full_name)) = LOWER(TRIM(?)) AND (is_deleted = 0 OR is_deleted IS NULL)`).get(schoolId, nameCandidate);
+        const nameKey = String(r.student_name || r.student_identifier).trim().replace(/\s+/g, ' ').toLowerCase();
+        student = stuByName.get(nameKey) || null;
       }
 
       if (!student) {
@@ -1974,53 +2109,45 @@ financeRouter.post(
 
       const rawMethod = String(r.payment_method || fallbackMethod).toUpperCase().replace(/\s+/g, '_');
       const method = validMethods.includes(rawMethod) ? rawMethod : fallbackMethod;
-      const payDate = (r.payment_date && /^\d{4}-\d{2}-\d{2}$/.test(String(r.payment_date).trim()))
-        ? String(r.payment_date).trim()
-        : default_payment_date;
+      const payDate =
+        r.payment_date && /^\d{4}-\d{2}-\d{2}$/.test(String(r.payment_date).trim())
+          ? String(r.payment_date).trim()
+          : default_payment_date;
       const rowNotes = [r.notes, notes, 'Bulk imported paid fee'].filter(Boolean).join(' · ');
 
-      // Optional idempotent duplicate reference guard
       const externalRef = r.reference ? String(r.reference).trim() : '';
-      if (externalRef) {
-        const dupRef = db.prepare(`
-          SELECT id FROM payments
-          WHERE school_id = ? AND (payment_reference = ? OR provider_reference = ?) AND status != 'CANCELLED'
-        `).get(schoolId, externalRef, externalRef);
-        if (dupRef) {
-          skippedCount++;
-          skipped.push({
-            rowNumber,
-            identifier: student.admission_number || student.full_name,
-            reason: `Duplicate reference "${externalRef}" already imported`,
-          });
-          continue;
-        }
+      if (externalRef && activeExternalRefs.has(externalRef)) {
+        skippedCount++;
+        skipped.push({
+          rowNumber,
+          identifier: student.admission_number || student.full_name,
+          reason: `Duplicate reference "${externalRef}" already imported`,
+        });
+        continue;
       }
 
-      const catId = resolveOrCreateCategoryId(
-        schoolId,
+      const resolvedCat = await resolveOrCreateCategoryAsync(
         r.fee_category_id || resolvedDefaultCategoryId,
         r.category_name || default_category_name
       );
-      const catRow = catId ? (db.prepare(`SELECT name FROM fee_categories WHERE id = ? AND school_id = ?`).get(catId, schoolId) as any) : null;
-      const catLabel = r.category_name || catRow?.name || default_category_name || 'School Fees';
+      const catId = resolvedCat.id;
+      const catLabel = r.category_name || resolvedCat.name || default_category_name || 'School Fees';
 
       try {
         let targetInvoice: any = null;
         let action: 'APPLIED_TO_EXISTING' | 'CREATED_PAID_INVOICE' = 'CREATED_PAID_INVOICE';
 
         if (mode === 'AUTO_APPLY_OR_CREATE') {
-          // Prefer matching session/term open invoice where amount fits remaining balance
-          const openInvoices = db.prepare(`
-            SELECT * FROM invoices
-            WHERE school_id = ? AND student_id = ? AND status NOT IN ('PAID', 'CANCELLED') AND balance >= ?
-            ORDER BY
-              CASE WHEN COALESCE(academic_session_id, '') = COALESCE(?, '') AND COALESCE(term_id, '') = COALESCE(?, '') THEN 0 ELSE 1 END,
-              created_at ASC
-            LIMIT 1
-          `).all(schoolId, student.id, amountKobo, academic_session_id || null, term_id || null) as any[];
-          if (openInvoices.length > 0) {
-            targetInvoice = openInvoices[0];
+          const candidates = (openInvoicesByStudent.get(student.id) || []).filter(
+            (inv) => inv.status !== 'PAID' && inv.status !== 'CANCELLED' && Number(inv.balance) >= amountKobo
+          );
+          if (candidates.length > 0) {
+            candidates.sort((a, b) => {
+              const aMatch = (a.academic_session_id || '') === (academic_session_id || '') && (a.term_id || '') === (term_id || '') ? 0 : 1;
+              const bMatch = (b.academic_session_id || '') === (academic_session_id || '') && (b.term_id || '') === (term_id || '') ? 0 : 1;
+              return aMatch - bMatch;
+            });
+            targetInvoice = candidates[0];
             action = 'APPLIED_TO_EXISTING';
           }
         }
@@ -2028,7 +2155,7 @@ financeRouter.post(
         const paidAt = new Date().toISOString();
         paySeq += 1;
         let internalRef = generateInternalPaymentReference(slug, paySeq);
-        while (db.prepare(`SELECT id FROM payments WHERE school_id = ? AND (payment_reference = ? OR internal_reference = ?)`).get(schoolId, internalRef, internalRef)) {
+        while (usedInternalRefs.has(internalRef)) {
           paySeq += 1;
           internalRef = generateInternalPaymentReference(slug, paySeq);
         }
@@ -2040,37 +2167,47 @@ financeRouter.post(
         let invoiceId = '';
         let invoiceNumber = '';
 
-        db.exec('BEGIN TRANSACTION;');
-        try {
-          if (targetInvoice) {
-            invoiceId = targetInvoice.id;
-            invoiceNumber = targetInvoice.invoice_number;
-            previousBalanceKobo = Number(targetInvoice.balance) || 0;
-            const nextPaid = (Number(targetInvoice.amount_paid) || 0) + amountKobo;
-            currentBalanceKobo = Math.max(0, (Number(targetInvoice.total) || 0) - nextPaid);
-            const nextStatus = determineInvoiceStatus(Number(targetInvoice.total) || 0, nextPaid, targetInvoice.due_date, targetInvoice.status);
+        // Write strictly in FK order: (1) invoice + invoice_items, (2) payment, (3) receipt
+        if (targetInvoice) {
+          invoiceId = targetInvoice.id;
+          invoiceNumber = targetInvoice.invoice_number;
+          previousBalanceKobo = Number(targetInvoice.balance) || 0;
+          const nextPaid = (Number(targetInvoice.amount_paid) || 0) + amountKobo;
+          currentBalanceKobo = Math.max(0, (Number(targetInvoice.total) || 0) - nextPaid);
+          const nextStatus = determineInvoiceStatus(Number(targetInvoice.total) || 0, nextPaid, targetInvoice.due_date, targetInvoice.status);
 
-            db.prepare(`
-              UPDATE invoices SET amount_paid = ?, balance = ?, status = ?, updated_at = CURRENT_TIMESTAMP
-              WHERE id = ? AND school_id = ?
-            `).run(nextPaid, currentBalanceKobo, nextStatus, invoiceId, schoolId);
-          } else {
+          await runDualWrite(
+            `UPDATE invoices SET amount_paid = $1, balance = $2, status = $3, updated_at = CURRENT_TIMESTAMP
+             WHERE id = $4 AND school_id = $5`,
+            `UPDATE invoices SET amount_paid = ?, balance = ?, status = ?, updated_at = CURRENT_TIMESTAMP
+             WHERE id = ? AND school_id = ?`,
+            [nextPaid, currentBalanceKobo, nextStatus, invoiceId, schoolId]
+          );
+          targetInvoice.amount_paid = nextPaid;
+          targetInvoice.balance = currentBalanceKobo;
+          targetInvoice.status = nextStatus;
+        } else {
+          invSeq += 1;
+          invoiceNumber = generateInvoiceNumber(student.admission_number || 'INV', invSeq);
+          while (usedInvoiceNumbers.has(invoiceNumber)) {
             invSeq += 1;
             invoiceNumber = generateInvoiceNumber(student.admission_number || 'INV', invSeq);
-            while (db.prepare(`SELECT id FROM invoices WHERE school_id = ? AND invoice_number = ?`).get(schoolId, invoiceNumber)) {
-              invSeq += 1;
-              invoiceNumber = generateInvoiceNumber(student.admission_number || 'INV', invSeq);
-            }
-            invoiceId = `inv_${crypto.randomBytes(8).toString('hex')}`;
-            previousBalanceKobo = amountKobo;
-            currentBalanceKobo = 0;
+          }
+          usedInvoiceNumbers.add(invoiceNumber);
+          invoiceId = `inv_${crypto.randomBytes(8).toString('hex')}`;
+          previousBalanceKobo = amountKobo;
+          currentBalanceKobo = 0;
 
-            db.prepare(`
-              INSERT INTO invoices (
-                id, school_id, student_id, invoice_number, academic_session_id, term_id, class_id,
-                issue_date, due_date, subtotal, discount, total, amount_paid, balance, status, notes
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, 'PAID', ?)
-            `).run(
+          await runDualWrite(
+            `INSERT INTO invoices (
+               id, school_id, student_id, invoice_number, academic_session_id, term_id, class_id,
+               issue_date, due_date, subtotal, discount, total, amount_paid, balance, status, notes
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0, $11, $12, 0, 'PAID', $13)`,
+            `INSERT INTO invoices (
+               id, school_id, student_id, invoice_number, academic_session_id, term_id, class_id,
+               issue_date, due_date, subtotal, discount, total, amount_paid, balance, status, notes
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, 'PAID', ?)`,
+            [
               invoiceId,
               schoolId,
               student.id,
@@ -2083,30 +2220,31 @@ financeRouter.post(
               amountKobo,
               amountKobo,
               amountKobo,
-              rowNotes
-            );
+              rowNotes,
+            ]
+          );
 
-            db.prepare(`
-              INSERT INTO invoice_items (id, school_id, invoice_id, fee_category_id, description, quantity, unit_amount, total_amount)
-              VALUES (?, ?, ?, ?, ?, 1, ?, ?)
-            `).run(
-              `ii_${crypto.randomBytes(8).toString('hex')}`,
-              schoolId,
-              invoiceId,
-              catId,
-              catLabel,
-              amountKobo,
-              amountKobo
-            );
-          }
+          await runDualWrite(
+            `INSERT INTO invoice_items (id, school_id, invoice_id, fee_category_id, description, quantity, unit_amount, total_amount)
+             VALUES ($1, $2, $3, $4, $5, 1, $6, $7)`,
+            `INSERT INTO invoice_items (id, school_id, invoice_id, fee_category_id, description, quantity, unit_amount, total_amount)
+             VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
+            [`ii_${crypto.randomBytes(8).toString('hex')}`, schoolId, invoiceId, catId, catLabel, amountKobo, amountKobo]
+          );
+        }
 
-          db.prepare(`
-            INSERT INTO payments (
-              id, school_id, invoice_id, student_id, payment_reference, internal_reference,
-              amount, currency, payment_method, provider, provider_reference, status,
-              payment_date, paid_at, verified_at, verified_by, notes, received_by, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'NGN', ?, 'MANUAL', ?, 'SUCCESS', ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-          `).run(
+        await runDualWrite(
+          `INSERT INTO payments (
+             id, school_id, invoice_id, student_id, payment_reference, internal_reference,
+             amount, currency, payment_method, provider, provider_reference, status,
+             payment_date, paid_at, verified_at, verified_by, notes, received_by, created_at, updated_at
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'NGN', $8, 'MANUAL', $9, 'SUCCESS', $10, $11, $12, $13, $14, $15, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+          `INSERT INTO payments (
+             id, school_id, invoice_id, student_id, payment_reference, internal_reference,
+             amount, currency, payment_method, provider, provider_reference, status,
+             payment_date, paid_at, verified_at, verified_by, notes, received_by, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'NGN', ?, 'MANUAL', ?, 'SUCCESS', ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+          [
             paymentId,
             schoolId,
             invoiceId,
@@ -2121,26 +2259,49 @@ financeRouter.post(
             paidAt,
             req.user?.id || null,
             rowNotes,
-            req.user?.id || null
-          );
+            req.user?.id || null,
+          ]
+        );
+        usedInternalRefs.add(internalRef);
+        usedInternalRefs.add(paymentRef);
+        if (externalRef) activeExternalRefs.add(externalRef);
 
-          db.exec('COMMIT;');
-        } catch (txnErr) {
-          try { db.exec('ROLLBACK;'); } catch {}
-          throw txnErr;
+        // Issue official receipt awaited after payment is committed
+        rcpSeq += 1;
+        let receiptNumber = generateReceiptNumber(slug, rcpSeq);
+        while (usedReceiptNumbers.has(receiptNumber)) {
+          rcpSeq += 1;
+          receiptNumber = generateReceiptNumber(slug, rcpSeq);
         }
+        usedReceiptNumbers.add(receiptNumber);
+        const receiptId = `rcp_${crypto.randomBytes(8).toString('hex')}`;
+        const issueDate = new Date().toISOString().slice(0, 10);
 
-        const receipt = issueOfficialReceipt({
-          schoolId,
-          paymentId,
-          invoiceId,
-          studentId: student.id,
-          amountKobo,
-          previousBalanceKobo,
-          currentBalanceKobo,
-          issuedBy: req.user?.id,
-          notes: rowNotes,
-        });
+        await runDualWrite(
+          `INSERT INTO receipts (
+             id, school_id, receipt_number, payment_id, invoice_id, student_id,
+             amount, previous_balance, current_balance, issue_date, issued_by, notes, created_at
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, CURRENT_TIMESTAMP)
+           ON CONFLICT (id) DO NOTHING`,
+          `INSERT INTO receipts (
+             id, school_id, receipt_number, payment_id, invoice_id, student_id,
+             amount, previous_balance, current_balance, issue_date, issued_by, notes, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
+          [
+            receiptId,
+            schoolId,
+            receiptNumber,
+            paymentId,
+            invoiceId,
+            student.id,
+            amountKobo,
+            previousBalanceKobo,
+            currentBalanceKobo,
+            issueDate,
+            req.user?.id || null,
+            rowNotes,
+          ]
+        );
 
         importedCount++;
         totalImportedKobo += amountKobo;
@@ -2157,7 +2318,7 @@ financeRouter.post(
           amountNaira: toNaira(amountKobo),
           action,
           invoiceNumber,
-          receiptNumber: receipt.receiptNumber,
+          receiptNumber,
           paymentReference: paymentRef,
           status: 'IMPORTED',
         });

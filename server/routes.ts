@@ -31,6 +31,7 @@ import {
   requireRole,
   type AuthenticatedRequest,
 } from './tenantMiddleware.ts';
+import { invalidateSessionCache, invalidateUserSessionCache } from './postgresAuthService.ts';
 import { logAudit } from './audit.ts';
 import { NIGERIAN_STATES, SCHOOL_TYPES, SCHOOL_STATUSES } from '../src/constants/index.ts';
 import { financeRouter } from './financeRoutes.ts';
@@ -1309,7 +1310,10 @@ apiRouter.get('/v1/auth/me', requireAuth, async (req: AuthenticatedRequest, res)
     const pool = getPgPool();
     if (pool) {
       try {
-        const schRes = await queryPg('SELECT * FROM schools WHERE id = $1', [effectiveSchoolId]);
+        const [schRes, setRes] = await Promise.all([
+          queryPg('SELECT * FROM schools WHERE id = $1', [effectiveSchoolId]),
+          queryPg('SELECT * FROM school_settings WHERE school_id = $1', [effectiveSchoolId]),
+        ]);
         if (schRes.rows.length > 0) {
           activeSchool = schRes.rows[0];
           // Sync into cacheDb
@@ -1330,7 +1334,6 @@ apiRouter.get('/v1/auth/me', requireAuth, async (req: AuthenticatedRequest, res)
             );
           } catch {}
         }
-        const setRes = await queryPg('SELECT * FROM school_settings WHERE school_id = $1', [effectiveSchoolId]);
         if (setRes.rows.length > 0) {
           activeSettings = setRes.rows[0];
           try {
@@ -1435,6 +1438,7 @@ apiRouter.post('/v1/auth/switch-school', requireAuth, async (req: AuthenticatedR
     }
   }
   if (token) {
+    invalidateSessionCache(token);
     try {
       cacheDb.prepare('UPDATE sessions SET school_id = ? WHERE token = ? AND user_id = ?').run(school_id, token, user.id);
     } catch {}
@@ -1444,9 +1448,11 @@ apiRouter.post('/v1/auth/switch-school', requireAuth, async (req: AuthenticatedR
   let activeSettings: any = null;
   if (pool) {
     try {
-      const schRes = await queryPg('SELECT * FROM schools WHERE id = $1', [school_id]);
+      const [schRes, setRes] = await Promise.all([
+        queryPg('SELECT * FROM schools WHERE id = $1', [school_id]),
+        queryPg('SELECT * FROM school_settings WHERE school_id = $1', [school_id]),
+      ]);
       activeSchool = schRes.rows[0] || null;
-      const setRes = await queryPg('SELECT * FROM school_settings WHERE school_id = $1', [school_id]);
       activeSettings = setRes.rows[0] || null;
     } catch {}
   }
@@ -1493,6 +1499,7 @@ apiRouter.post('/v1/auth/exit-school', requireAuth, async (req: AuthenticatedReq
     }
   }
   if (token) {
+    invalidateSessionCache(token);
     try {
       cacheDb.prepare('UPDATE sessions SET school_id = NULL WHERE token = ? AND user_id = ?').run(token, user.id);
     } catch {}
@@ -1936,35 +1943,41 @@ apiRouter.get('/v1/school/stats', requireAuth, requireTenant, requireRole(DIRECT
 
   if (pool) {
     try {
-      const totStu = (await queryPg('SELECT COUNT(*) as c FROM students WHERE school_id = $1 AND (is_deleted = 0 OR is_deleted IS NULL)', [schoolId])).rows[0]?.c || 0;
-      const actStu = (await queryPg("SELECT COUNT(*) as c FROM students WHERE school_id = $1 AND student_status = 'ACTIVE' AND (is_deleted = 0 OR is_deleted IS NULL)", [schoolId])).rows[0]?.c || 0;
-      const totCls = (await queryPg('SELECT COUNT(*) as c FROM classes WHERE school_id = $1 AND (is_deleted = 0 OR is_deleted IS NULL)', [schoolId])).rows[0]?.c || 0;
-      const totStf = (await queryPg('SELECT COUNT(*) as c FROM staff WHERE school_id = $1 AND (is_deleted = 0 OR is_deleted IS NULL)', [schoolId])).rows[0]?.c || 0;
-      const totPar = (await queryPg('SELECT COUNT(*) as c FROM parents WHERE school_id = $1 AND (is_deleted = 0 OR is_deleted IS NULL)', [schoolId])).rows[0]?.c || 0;
-
-      const actSes = (await queryPg("SELECT name FROM academic_sessions WHERE school_id = $1 AND status = 'ACTIVE' LIMIT 1", [schoolId])).rows[0];
-      const actTrm = (await queryPg("SELECT name FROM terms WHERE school_id = $1 AND status = 'ACTIVE' LIMIT 1", [schoolId])).rows[0];
-      const setRow = (await queryPg('SELECT current_academic_session, current_term FROM school_settings WHERE school_id = $1', [schoolId])).rows[0];
-
-      const recStu = (await queryPg(`
-        SELECT id, admission_number, full_name, class_name, student_status, created_at
-        FROM students
-        WHERE school_id = $1 AND (is_deleted = 0 OR is_deleted IS NULL)
-        ORDER BY created_at DESC
-        LIMIT 5
-      `, [schoolId])).rows;
-
+      const [aggRes, recRes] = await Promise.all([
+        queryPg(
+          `SELECT
+             (SELECT COUNT(*) FROM students WHERE school_id = $1 AND (is_deleted = 0 OR is_deleted IS NULL)) AS total_students,
+             (SELECT COUNT(*) FROM students WHERE school_id = $1 AND student_status = 'ACTIVE' AND (is_deleted = 0 OR is_deleted IS NULL)) AS active_students,
+             (SELECT COUNT(*) FROM classes WHERE school_id = $1 AND (is_deleted = 0 OR is_deleted IS NULL)) AS total_classes,
+             (SELECT COUNT(*) FROM staff WHERE school_id = $1 AND (is_deleted = 0 OR is_deleted IS NULL)) AS total_staff,
+             (SELECT COUNT(*) FROM parents WHERE school_id = $1 AND (is_deleted = 0 OR is_deleted IS NULL)) AS total_parents,
+             (SELECT name FROM academic_sessions WHERE school_id = $1 AND status = 'ACTIVE' LIMIT 1) AS active_session_name,
+             (SELECT name FROM terms WHERE school_id = $1 AND status = 'ACTIVE' LIMIT 1) AS active_term_name,
+             (SELECT current_academic_session FROM school_settings WHERE school_id = $1 LIMIT 1) AS settings_session,
+             (SELECT current_term FROM school_settings WHERE school_id = $1 LIMIT 1) AS settings_term`,
+          [schoolId]
+        ),
+        queryPg(
+          `SELECT id, admission_number, full_name, class_name, student_status, created_at
+           FROM students
+           WHERE school_id = $1 AND (is_deleted = 0 OR is_deleted IS NULL)
+           ORDER BY created_at DESC
+           LIMIT 5`,
+          [schoolId]
+        ),
+      ]);
+      const agg = aggRes.rows[0] || {};
       return res.json({
         success: true,
         stats: {
-          totalStudents: Number(totStu),
-          activeStudents: Number(actStu),
-          totalClasses: Number(totCls),
-          totalStaff: Number(totStf),
-          totalParents: Number(totPar),
-          currentAcademicSession: actSes?.name || setRow?.current_academic_session || '2024/2025',
-          currentTerm: actTrm?.name || setRow?.current_term || '1st Term',
-          recentStudents: recStu,
+          totalStudents: Number(agg.total_students || 0),
+          activeStudents: Number(agg.active_students || 0),
+          totalClasses: Number(agg.total_classes || 0),
+          totalStaff: Number(agg.total_staff || 0),
+          totalParents: Number(agg.total_parents || 0),
+          currentAcademicSession: agg.active_session_name || agg.settings_session || '2024/2025',
+          currentTerm: agg.active_term_name || agg.settings_term || '1st Term',
+          recentStudents: recRes.rows,
         },
       });
     } catch (e: any) {
@@ -2734,18 +2747,19 @@ apiRouter.post(
     if (pool) {
       try {
         const stuRes = await queryPg(
-          `SELECT admission_number, LOWER(full_name) as clean_name,
+          `SELECT admission_number, is_deleted, LOWER(full_name) as clean_name,
                   LOWER(COALESCE(class_name, '')) as clean_class,
                   LOWER(COALESCE(class_arm_name, '')) as clean_arm,
                   LOWER(COALESCE(gender, '')) as clean_gender,
                   LOWER(COALESCE(phone, '')) as clean_phone,
                   LOWER(COALESCE(email, '')) as clean_email
-           FROM students WHERE school_id = $1 AND (is_deleted = 0 OR is_deleted IS NULL)`,
+           FROM students WHERE school_id = $1`,
           [schoolId]
         );
         for (const r of stuRes.rows) {
+          // Track ALL admission numbers (including soft-deleted) to avoid UNIQUE (school_id, admission_number) crashes
           if (r.admission_number) existingAdmissions.add(r.admission_number.trim().toLowerCase());
-          if (r.clean_name) {
+          if (Number(r.is_deleted || 0) !== 1 && r.clean_name) {
             preExistingNames.add(r.clean_name);
             preExistingFingerprints.add(`${r.clean_name}|${r.clean_class}|${r.clean_arm}|${r.clean_gender}|${r.clean_phone}|${r.clean_email}`);
           }
@@ -2778,17 +2792,17 @@ apiRouter.post(
     // Also sync local cache existing sets
     try {
       const localStudents = cacheDb.prepare(`
-        SELECT admission_number, LOWER(full_name) as clean_name,
+        SELECT admission_number, is_deleted, LOWER(full_name) as clean_name,
                LOWER(COALESCE(class_name, '')) as clean_class,
                LOWER(COALESCE(class_arm_name, '')) as clean_arm,
                LOWER(COALESCE(gender, '')) as clean_gender,
                LOWER(COALESCE(phone, '')) as clean_phone,
                LOWER(COALESCE(email, '')) as clean_email
-        FROM students WHERE school_id = ? AND (is_deleted = 0 OR is_deleted IS NULL)
+        FROM students WHERE school_id = ?
       `).all(schoolId) as any[];
       for (const r of localStudents) {
         if (r.admission_number) existingAdmissions.add(r.admission_number.trim().toLowerCase());
-        if (r.clean_name) {
+        if (Number(r.is_deleted || 0) !== 1 && r.clean_name) {
           preExistingNames.add(r.clean_name);
           preExistingFingerprints.add(`${r.clean_name}|${r.clean_class}|${r.clean_arm}|${r.clean_gender}|${r.clean_phone}|${r.clean_email}`);
         }
@@ -2846,6 +2860,24 @@ apiRouter.post(
       class_name: string | null;
       class_arm_name: string | null;
       gender: string | null;
+    }> = [];
+
+    const stagedStudents: Array<{
+      rowNum: number;
+      rawAdm: string;
+      studentId: string;
+      effectiveAdm: string;
+      fn: string;
+      mn: string | null;
+      ln: string;
+      fullName: string;
+      gender: string | null;
+      phone: string | null;
+      email: string | null;
+      resolvedClassId: string | null;
+      resolvedArmId: string | null;
+      resolvedClassName: string | null;
+      resolvedArmName: string | null;
     }> = [];
 
     try {
@@ -3025,52 +3057,108 @@ apiRouter.post(
         }
 
         const studentId = 'stu_' + crypto.randomUUID().slice(0, 10);
-        const effectiveAdm = rawAdm || batchAllocator.allocateNext();
-        if (!rawAdm) generatedAdmissionCount++;
-
-        // 1. Authoritative Neon PostgreSQL Persistence
-        if (pgClient) {
-          try {
-            await pgClient.query(`SAVEPOINT sp_stu_${i}`);
-            await pgClient.query(
-              `INSERT INTO students (
-                id, school_id, admission_number, first_name, middle_name, last_name, full_name,
-                gender, phone, email, class_id, class_arm_id, class_name, class_arm_name, student_status, is_deleted
-              ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'ACTIVE', 0)`,
-              [
-                studentId,
-                schoolId,
-                effectiveAdm,
-                fn,
-                mn || null,
-                ln,
-                fullName,
-                gender,
-                phone || null,
-                email ? email.toLowerCase() : null,
-                resolvedClassId,
-                resolvedArmId,
-                resolvedClassName,
-                resolvedArmName,
-              ]
-            );
-            await pgClient.query(`RELEASE SAVEPOINT sp_stu_${i}`);
-          } catch (pgErr: any) {
-            await pgClient.query(`ROLLBACK TO SAVEPOINT sp_stu_${i}`);
-            failedCount++;
-            errors.push({
-              row: i + 1,
-              admission_number: rawAdm || undefined,
-              student_name: fullName,
-              error: `Cloud database write failed: ${pgErr.message}`,
-            });
-            continue;
+        let effectiveAdm = rawAdm || batchAllocator.allocateNext();
+        if (!rawAdm) {
+          while (existingAdmissions.has(effectiveAdm.toLowerCase()) || seenInBatchAdmissions.has(effectiveAdm.toLowerCase())) {
+            effectiveAdm = batchAllocator.allocateNext();
           }
+          generatedAdmissionCount++;
         }
 
-        // 2. Local SQLite Engine Cache
+        seenInBatchAdmissions.add(effectiveAdm.toLowerCase());
+        seenInBatchFingerprints.add(rowFingerprint);
+        seenInBatchNames.add(cleanNameKey);
+
+        stagedStudents.push({
+          rowNum: i + 1,
+          rawAdm,
+          studentId,
+          effectiveAdm,
+          fn,
+          mn: mn || null,
+          ln,
+          fullName,
+          gender,
+          phone: phone || null,
+          email: email ? email.toLowerCase() : null,
+          resolvedClassId,
+          resolvedArmId,
+          resolvedClassName,
+          resolvedArmName,
+        });
+      }
+
+      // Batched multi-row insert into Neon PG (chunks of 50 -> 50x fewer roundtrips!)
+      const succeededRows: typeof stagedStudents = [];
+      if (pgClient && stagedStudents.length > 0) {
+        const CHUNK = 50;
+        for (let cStart = 0; cStart < stagedStudents.length; cStart += CHUNK) {
+          const slice = stagedStudents.slice(cStart, cStart + CHUNK);
+          const spName = `sp_stu_batch_${cStart}`;
+          await pgClient.query(`SAVEPOINT ${spName}`);
+          try {
+            const valuesSql: string[] = [];
+            const params: any[] = [];
+            slice.forEach((s, idx) => {
+              const base = idx * 14;
+              valuesSql.push(
+                `($${base + 1},$${base + 2},$${base + 3},$${base + 4},$${base + 5},$${base + 6},$${base + 7},$${base + 8},$${base + 9},$${base + 10},$${base + 11},$${base + 12},$${base + 13},$${base + 14},'ACTIVE',0)`
+              );
+              params.push(
+                s.studentId, schoolId, s.effectiveAdm, s.fn, s.mn, s.ln, s.fullName,
+                s.gender, s.phone, s.email, s.resolvedClassId, s.resolvedArmId, s.resolvedClassName, s.resolvedArmName
+              );
+            });
+            await pgClient.query(
+              `INSERT INTO students (
+                 id, school_id, admission_number, first_name, middle_name, last_name, full_name,
+                 gender, phone, email, class_id, class_arm_id, class_name, class_arm_name, student_status, is_deleted
+               ) VALUES ${valuesSql.join(',')}
+               ON CONFLICT (school_id, admission_number) DO NOTHING`,
+              params
+            );
+            await pgClient.query(`RELEASE SAVEPOINT ${spName}`);
+            succeededRows.push(...slice);
+          } catch {
+            // Fallback to per-row savepoint inside only the failed chunk so valid rows still import
+            await pgClient.query(`ROLLBACK TO SAVEPOINT ${spName}`);
+            for (const s of slice) {
+              const rowSp = `sp_stu_row_${s.rowNum}`;
+              try {
+                await pgClient.query(`SAVEPOINT ${rowSp}`);
+                await pgClient.query(
+                  `INSERT INTO students (
+                     id, school_id, admission_number, first_name, middle_name, last_name, full_name,
+                     gender, phone, email, class_id, class_arm_id, class_name, class_arm_name, student_status, is_deleted
+                   ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'ACTIVE',0)`,
+                  [
+                    s.studentId, schoolId, s.effectiveAdm, s.fn, s.mn, s.ln, s.fullName,
+                    s.gender, s.phone, s.email, s.resolvedClassId, s.resolvedArmId, s.resolvedClassName, s.resolvedArmName,
+                  ]
+                );
+                await pgClient.query(`RELEASE SAVEPOINT ${rowSp}`);
+                succeededRows.push(s);
+              } catch (pgErr: any) {
+                await pgClient.query(`ROLLBACK TO SAVEPOINT ${rowSp}`);
+                failedCount++;
+                errors.push({
+                  row: s.rowNum,
+                  admission_number: s.rawAdm || undefined,
+                  student_name: s.fullName,
+                  error: `Cloud database write failed: ${pgErr.message}`,
+                });
+              }
+            }
+          }
+        }
+      } else {
+        succeededRows.push(...stagedStudents);
+      }
+
+      // Single SQLite transaction sync for local engine cache
+      if (succeededRows.length > 0) {
         try {
-          cacheDb.prepare(`
+          const sqStmt = cacheDb.prepare(`
             INSERT INTO students (
               id, school_id, admission_number, first_name, middle_name, last_name, full_name,
               gender, phone, email, class_id, class_arm_id, class_name, class_arm_name, student_status, is_deleted
@@ -3082,39 +3170,36 @@ apiRouter.post(
               class_name = excluded.class_name,
               class_arm_name = excluded.class_arm_name,
               student_status = excluded.student_status
-          `).run(
-            studentId,
-            schoolId,
-            effectiveAdm,
-            fn,
-            mn || null,
-            ln,
-            fullName,
-            gender,
-            phone || null,
-            email ? email.toLowerCase() : null,
-            resolvedClassId,
-            resolvedArmId,
-            resolvedClassName,
-            resolvedArmName
-          );
+          `);
+          cacheDb.exec('BEGIN TRANSACTION;');
+          try {
+            for (const s of succeededRows) {
+              sqStmt.run(
+                s.studentId, schoolId, s.effectiveAdm, s.fn, s.mn, s.ln, s.fullName,
+                s.gender, s.phone, s.email, s.resolvedClassId, s.resolvedArmId, s.resolvedClassName, s.resolvedArmName
+              );
+            }
+            cacheDb.exec('COMMIT;');
+          } catch (sqTxnErr) {
+            try { cacheDb.exec('ROLLBACK;'); } catch {}
+            throw sqTxnErr;
+          }
         } catch (sqErr) {
           console.warn('[Bulk Import Local Cache Notice]', sqErr);
         }
+      }
 
-        seenInBatchAdmissions.add(effectiveAdm.toLowerCase());
-        seenInBatchFingerprints.add(rowFingerprint);
-        seenInBatchNames.add(cleanNameKey);
-        importedCount++;
+      importedCount = succeededRows.length;
+      for (const s of succeededRows) {
         if (importedStudentsPreview.length < 50) {
           importedStudentsPreview.push({
-            id: studentId,
-            full_name: fullName,
-            admission_number: effectiveAdm,
-            class_id: resolvedClassId,
-            class_name: resolvedClassName,
-            class_arm_name: resolvedArmName,
-            gender,
+            id: s.studentId,
+            full_name: s.fullName,
+            admission_number: s.effectiveAdm,
+            class_id: s.resolvedClassId,
+            class_name: s.resolvedClassName,
+            class_arm_name: s.resolvedArmName,
+            gender: s.gender,
           });
         }
       }
@@ -7109,6 +7194,7 @@ apiRouter.patch(
         await queryPg('DELETE FROM sessions WHERE user_id = $1', [userId]);
       }
     }
+    invalidateUserSessionCache(userId);
     try {
       cacheDb.prepare('UPDATE users SET is_active = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(activeFlag, userId);
       if (activeFlag === 0) {

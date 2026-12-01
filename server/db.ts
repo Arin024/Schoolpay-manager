@@ -258,6 +258,7 @@ export async function initDatabase() {
     migrateRecoveryColumns();
     migrateNullableDirectoryColumnsSqlite();
     migrateWebsiteAndStaffWorkspaceSqlite();
+    ensurePerformanceIndexesSqlite();
   } finally {
     setInitialSeedingState(false);
   }
@@ -291,7 +292,7 @@ export async function initDatabase() {
     pgPool = new pg.Pool({
       connectionString: databaseUrl,
       ssl: databaseUrl.includes('localhost') ? false : { rejectUnauthorized: true },
-      max: 5,
+      max: 10,
       idleTimeoutMillis: 20000,
       connectionTimeoutMillis: 30000, // Generous 30s timeout for Neon serverless cold wake-up
       statement_timeout: 30000,
@@ -368,12 +369,35 @@ export async function initDatabase() {
             'ALTER TABLE invoice_discounts ADD COLUMN IF NOT EXISTS percentage NUMERIC DEFAULT 0',
             'ALTER TABLE invoice_discounts ADD COLUMN IF NOT EXISTS authorized_by VARCHAR(64)',
           ];
-          for (const stmt of alterStatements) {
-            try {
-              await client.query(stmt);
-            } catch {
-              // Column may already exist or be nullable
-            }
+          // Execute idempotent column adjustments in parallel batches to speed up cold start
+          const activePool = pgPool;
+          for (let i = 0; i < alterStatements.length; i += 6) {
+            const batch = alterStatements.slice(i, i + 6);
+            await Promise.allSettled(batch.map((stmt) => activePool.query(stmt)));
+          }
+
+          // Strictly non-destructive composite performance indexes for hot multi-tenant lookups
+          const perfIndexStatements = [
+            'CREATE INDEX IF NOT EXISTS idx_perf_sessions_token ON sessions(token)',
+            'CREATE INDEX IF NOT EXISTS idx_perf_sessions_user ON sessions(user_id)',
+            'CREATE INDEX IF NOT EXISTS idx_perf_user_roles_user_school ON user_roles(user_id, school_id)',
+            'CREATE INDEX IF NOT EXISTS idx_perf_students_school_active ON students(school_id, is_deleted)',
+            'CREATE INDEX IF NOT EXISTS idx_perf_students_school_user ON students(school_id, user_id)',
+            'CREATE INDEX IF NOT EXISTS idx_perf_students_school_class ON students(school_id, class_id)',
+            'CREATE INDEX IF NOT EXISTS idx_perf_classes_school_active ON classes(school_id, is_deleted)',
+            'CREATE INDEX IF NOT EXISTS idx_perf_staff_school_active ON staff(school_id, is_deleted)',
+            'CREATE INDEX IF NOT EXISTS idx_perf_parents_school_active ON parents(school_id, is_deleted)',
+            'CREATE INDEX IF NOT EXISTS idx_perf_scores_school_student ON student_scores(school_id, student_id, status)',
+            'CREATE INDEX IF NOT EXISTS idx_perf_scores_school_session_term ON student_scores(school_id, academic_session_id, term_id)',
+            'CREATE INDEX IF NOT EXISTS idx_perf_invoices_school_student ON invoices(school_id, student_id, status)',
+            'CREATE INDEX IF NOT EXISTS idx_perf_payments_school_student ON payments(school_id, student_id)',
+            'CREATE INDEX IF NOT EXISTS idx_perf_report_cards_school_student ON report_cards(school_id, student_id, status)',
+            'CREATE INDEX IF NOT EXISTS idx_perf_session_rc_school_student ON session_report_cards(school_id, student_id, status)',
+            'CREATE INDEX IF NOT EXISTS idx_perf_subjects_school_class ON subjects(school_id, class_id)',
+          ];
+          for (let i = 0; i < perfIndexStatements.length; i += 6) {
+            const batch = perfIndexStatements.slice(i, i + 6);
+            await Promise.allSettled(batch.map((stmt) => activePool.query(stmt)));
           }
 
           // Execute idempotent 005_performance_parent_portal.sql migration on Neon PostgreSQL before hydration
@@ -446,6 +470,14 @@ export async function initDatabase() {
             const mig013Sql = fs.readFileSync(mig013Path, 'utf8');
             await client.query(mig013Sql);
             console.log('[Neon PostgreSQL] Verified/applied migration 013_department_course_scope_and_exam_arm.sql');
+          }
+
+          // Execute idempotent 014_flexible_subjects_code_scope.sql migration on Neon PostgreSQL
+          const mig014Path = path.resolve(process.cwd(), 'migrations/014_flexible_subjects_code_scope.sql');
+          if (fs.existsSync(mig014Path)) {
+            const mig014Sql = fs.readFileSync(mig014Path, 'utf8');
+            await client.query(mig014Sql);
+            console.log('[Neon PostgreSQL] Verified/applied migration 014_flexible_subjects_code_scope.sql');
           }
         } finally {
           client.release();
@@ -578,6 +610,34 @@ async function hydrateSqliteFromPostgres() {
       rawDb.exec('PRAGMA foreign_keys = ON;');
     } catch {}
     client.release();
+  }
+}
+
+function ensurePerformanceIndexesSqlite() {
+  const statements = [
+    'CREATE INDEX IF NOT EXISTS idx_perf_sessions_token ON sessions(token)',
+    'CREATE INDEX IF NOT EXISTS idx_perf_sessions_user ON sessions(user_id)',
+    'CREATE INDEX IF NOT EXISTS idx_perf_user_roles_user_school ON user_roles(user_id, school_id)',
+    'CREATE INDEX IF NOT EXISTS idx_perf_students_school_active ON students(school_id, is_deleted)',
+    'CREATE INDEX IF NOT EXISTS idx_perf_students_school_user ON students(school_id, user_id)',
+    'CREATE INDEX IF NOT EXISTS idx_perf_students_school_class ON students(school_id, class_id)',
+    'CREATE INDEX IF NOT EXISTS idx_perf_classes_school_active ON classes(school_id, is_deleted)',
+    'CREATE INDEX IF NOT EXISTS idx_perf_staff_school_active ON staff(school_id, is_deleted)',
+    'CREATE INDEX IF NOT EXISTS idx_perf_parents_school_active ON parents(school_id, is_deleted)',
+    'CREATE INDEX IF NOT EXISTS idx_perf_scores_school_student ON student_scores(school_id, student_id, status)',
+    'CREATE INDEX IF NOT EXISTS idx_perf_scores_school_session_term ON student_scores(school_id, academic_session_id, term_id)',
+    'CREATE INDEX IF NOT EXISTS idx_perf_invoices_school_student ON invoices(school_id, student_id, status)',
+    'CREATE INDEX IF NOT EXISTS idx_perf_payments_school_student ON payments(school_id, student_id)',
+    'CREATE INDEX IF NOT EXISTS idx_perf_report_cards_school_student ON report_cards(school_id, student_id, status)',
+    'CREATE INDEX IF NOT EXISTS idx_perf_session_rc_school_student ON session_report_cards(school_id, student_id, status)',
+    'CREATE INDEX IF NOT EXISTS idx_perf_subjects_school_class ON subjects(school_id, class_id)',
+  ];
+  for (const sql of statements) {
+    try {
+      rawDb.exec(sql);
+    } catch {
+      // Table may be created by a subsequent migration; safe to skip
+    }
   }
 }
 
@@ -1148,7 +1208,7 @@ function migrateStep4Columns() {
       db.exec(`
         DROP INDEX IF EXISTS idx_subjects_active_scope_unique;
         CREATE UNIQUE INDEX IF NOT EXISTS idx_subjects_active_scope_unique
-          ON subjects (school_id, LOWER(name), COALESCE(class_id, ''), COALESCE(semester_tag, ''), LOWER(COALESCE(department, '')))
+          ON subjects (school_id, LOWER(name), COALESCE(UPPER(code), ''), COALESCE(class_id, ''), COALESCE(semester_tag, ''), LOWER(COALESCE(department, '')))
           WHERE (is_deleted = 0 OR is_deleted IS NULL);
         CREATE INDEX IF NOT EXISTS idx_subjects_school_class_sem
           ON subjects (school_id, class_id, semester_tag)

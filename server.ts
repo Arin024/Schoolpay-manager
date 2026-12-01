@@ -18,6 +18,7 @@ if (fs.existsSync('.env.local')) {
 process.env.DISABLE_HMR = 'true';
 
 import express from 'express';
+import compression from 'compression';
 // Note: Vite dev server is dynamically loaded only in development mode to save ~50MB RAM in production
 import path from 'node:path';
 import { initDatabase, isPgConnected, ensurePgConnected, getPgStatus, getPgEndpointHostPrefix } from './server/db.ts';
@@ -44,6 +45,14 @@ async function startServer() {
   }
 
   app.disable('x-powered-by');
+
+  // Enable gzip/deflate compression for all HTML, JS, CSS, SVG, and JSON API responses >= 1KB
+  app.use(
+    compression({
+      threshold: 1024,
+      level: 6,
+    })
+  );
 
   // Strict CORS Allowlist Middleware for multi-domain support (bursariq.com.ng, subdomains, cloud run, localhost)
   const extraAllowedOrigins = (process.env.ALLOWED_ORIGINS || '')
@@ -208,7 +217,18 @@ async function startServer() {
 
   // Serve static assets from public (robots.txt, sitemap.xml, og-image.png, icons, etc.)
   const publicDir = path.resolve(process.cwd(), 'public');
-  app.use(express.static(publicDir));
+  app.use(
+    express.static(publicDir, {
+      etag: true,
+      lastModified: true,
+      maxAge: '7d',
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith('.html') || filePath.endsWith('sw.js') || filePath.endsWith('.webmanifest')) {
+          res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        }
+      },
+    })
+  );
 
   // Lightweight Production Memory Heartbeat (Logs once every 15 minutes, unrefed)
   const memMonitorInterval = setInterval(() => {

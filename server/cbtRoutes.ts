@@ -1174,6 +1174,21 @@ cbtRouter.post(
     let nextOrder = Number(maxOrderRow?.max_ord || 0);
     let importedCount = 0;
 
+    const preparedQuestions: Array<{
+      id: string;
+      order: number;
+      qType: string;
+      qText: string;
+      optA: string | null;
+      optB: string | null;
+      optC: string | null;
+      optD: string | null;
+      optE: string | null;
+      correct: string;
+      explanation: string | null;
+      marks: number;
+    }> = [];
+
     for (const item of items) {
       const qText = String(item.question_text || '').trim();
       const correct = String(item.correct_answer || '').trim();
@@ -1186,35 +1201,74 @@ cbtRouter.post(
         : 'MCQ';
       const marks = Math.max(0.5, Number(item.marks || 1) || 1);
       nextOrder++;
-      const qId = newId('cbtq');
+      preparedQuestions.push({
+        id: newId('cbtq'),
+        order: nextOrder,
+        qType,
+        qText,
+        optA: qType === 'TRUE_FALSE' ? 'True' : item.option_a ? String(item.option_a).trim() : null,
+        optB: qType === 'TRUE_FALSE' ? 'False' : item.option_b ? String(item.option_b).trim() : null,
+        optC: qType === 'MCQ' && item.option_c ? String(item.option_c).trim() : null,
+        optD: qType === 'MCQ' && item.option_d ? String(item.option_d).trim() : null,
+        optE: qType === 'MCQ' && item.option_e ? String(item.option_e).trim() : null,
+        correct: qType === 'SHORT_ANSWER' ? correct : correct.toUpperCase(),
+        explanation: item.explanation ? String(item.explanation).trim() : null,
+        marks,
+      });
+    }
 
-      await execWrite(
-        `INSERT INTO cbt_questions (
-          id, school_id, cbt_exam_id, question_order, question_type, question_text, question_image_url,
-          option_a, option_b, option_c, option_d, option_e, correct_answer, explanation, marks
-        ) VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8, $9, $10, $11, $12, $13, $14)`,
-        `INSERT INTO cbt_questions (
-          id, school_id, cbt_exam_id, question_order, question_type, question_text, question_image_url,
-          option_a, option_b, option_c, option_d, option_e, correct_answer, explanation, marks
-        ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          qId,
-          schoolId,
-          examId,
-          nextOrder,
-          qType,
-          qText,
-          qType === 'TRUE_FALSE' ? 'True' : item.option_a ? String(item.option_a).trim() : null,
-          qType === 'TRUE_FALSE' ? 'False' : item.option_b ? String(item.option_b).trim() : null,
-          qType === 'MCQ' && item.option_c ? String(item.option_c).trim() : null,
-          qType === 'MCQ' && item.option_d ? String(item.option_d).trim() : null,
-          qType === 'MCQ' && item.option_e ? String(item.option_e).trim() : null,
-          qType === 'SHORT_ANSWER' ? correct : correct.toUpperCase(),
-          item.explanation ? String(item.explanation).trim() : null,
-          marks,
-        ]
-      );
-      importedCount++;
+    if (preparedQuestions.length > 0) {
+      const pool = getPgPool();
+      if (pool) {
+        const CHUNK = 50;
+        for (let i = 0; i < preparedQuestions.length; i += CHUNK) {
+          const slice = preparedQuestions.slice(i, i + CHUNK);
+          const valuesSql: string[] = [];
+          const params: any[] = [];
+          slice.forEach((q, idx) => {
+            const base = idx * 14;
+            valuesSql.push(
+              `($${base + 1},$${base + 2},$${base + 3},$${base + 4},$${base + 5},$${base + 6},NULL,$${base + 7},$${base + 8},$${base + 9},$${base + 10},$${base + 11},$${base + 12},$${base + 13},$${base + 14})`
+            );
+            params.push(
+              q.id, schoolId, examId, q.order, q.qType, q.qText,
+              q.optA, q.optB, q.optC, q.optD, q.optE, q.correct, q.explanation, q.marks
+            );
+          });
+          await queryPg(
+            `INSERT INTO cbt_questions (
+              id, school_id, cbt_exam_id, question_order, question_type, question_text, question_image_url,
+              option_a, option_b, option_c, option_d, option_e, correct_answer, explanation, marks
+            ) VALUES ${valuesSql.join(',')}`,
+            params
+          );
+        }
+      }
+
+      try {
+        const stmt = cacheDb.prepare(
+          `INSERT INTO cbt_questions (
+            id, school_id, cbt_exam_id, question_order, question_type, question_text, question_image_url,
+            option_a, option_b, option_c, option_d, option_e, correct_answer, explanation, marks
+          ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`
+        );
+        cacheDb.exec('BEGIN TRANSACTION;');
+        try {
+          for (const q of preparedQuestions) {
+            stmt.run(
+              q.id, schoolId, examId, q.order, q.qType, q.qText,
+              q.optA, q.optB, q.optC, q.optD, q.optE, q.correct, q.explanation, q.marks
+            );
+          }
+          cacheDb.exec('COMMIT;');
+        } catch (sqTxnErr) {
+          try { cacheDb.exec('ROLLBACK;'); } catch {}
+          throw sqTxnErr;
+        }
+      } catch (e) {
+        if (!pool) throw e;
+      }
+      importedCount = preparedQuestions.length;
     }
 
     const totalMarks = await recalculateExamTotalMarks(schoolId, examId);

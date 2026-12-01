@@ -39,6 +39,98 @@ export interface SessionData {
   schoolId: string | null;
   roles: UserRoleRecord[];
   impersonatedBy: string | null;
+  school?: { id: string; status: string; name: string; [key: string]: any } | null;
+}
+
+const SESSION_CACHE_TTL_MS = 15_000;
+const SCHOOL_CACHE_TTL_MS = 15_000;
+const MAX_CACHE_ENTRIES = 500;
+const SQLITE_SYNC_INTERVAL_MS = 5 * 60 * 1000;
+
+const sessionCache = new Map<string, { data: SessionData; expiresAt: number }>();
+const schoolCache = new Map<string, { school: any; expiresAt: number }>();
+const lastSchoolSqliteSyncAt = new Map<string, number>();
+
+export function invalidateSessionCache(token?: string | null): void {
+  if (!token) return;
+  sessionCache.delete(token);
+}
+
+export function invalidateUserSessionCache(userId?: string | null): void {
+  if (!userId) return;
+  for (const [key, entry] of sessionCache.entries()) {
+    if (entry.data.user.id === userId) {
+      sessionCache.delete(key);
+    }
+  }
+}
+
+export function invalidateSchoolCache(schoolId?: string | null): void {
+  if (!schoolId) return;
+  schoolCache.delete(schoolId);
+  for (const [key, entry] of sessionCache.entries()) {
+    if (entry.data.schoolId === schoolId || entry.data.school?.id === schoolId) {
+      sessionCache.delete(key);
+    }
+  }
+}
+
+export async function getSchoolCachedPg(schoolId: string): Promise<any | null> {
+  if (!schoolId) return null;
+  const cached = schoolCache.get(schoolId);
+  const now = Date.now();
+  if (cached && cached.expiresAt > now) {
+    return cached.school;
+  }
+
+  const pool = getPgPool();
+  if (!pool) return null;
+
+  const pgRes = await execPg(pool, 'SELECT * FROM schools WHERE id = $1', [schoolId]);
+  if (pgRes.rows.length === 0) return null;
+
+  const school = pgRes.rows[0];
+  if (schoolCache.size >= MAX_CACHE_ENTRIES) {
+    schoolCache.clear();
+  }
+  schoolCache.set(schoolId, { school, expiresAt: now + SCHOOL_CACHE_TTL_MS });
+
+  // Throttled non-blocking SQLite cache sync (at most once every 5 minutes per school)
+  const lastSync = lastSchoolSqliteSyncAt.get(schoolId) || 0;
+  if (now - lastSync > SQLITE_SYNC_INTERVAL_MS) {
+    lastSchoolSqliteSyncAt.set(schoolId, now);
+    try {
+      cacheDb.prepare(`
+        INSERT INTO schools (id, name, slug, type, status, address, state, lga, phone, email, website, current_plan_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          name = excluded.name,
+          status = excluded.status,
+          address = excluded.address,
+          state = excluded.state,
+          lga = excluded.lga,
+          phone = excluded.phone,
+          email = excluded.email,
+          website = excluded.website,
+          current_plan_id = COALESCE(excluded.current_plan_id, schools.current_plan_id)
+      `).run(
+        school.id,
+        school.name,
+        school.slug,
+        school.type || 'MIXED',
+        school.status || 'TRIAL',
+        school.address || '',
+        school.state || '',
+        school.lga || '',
+        school.phone || '',
+        school.email || '',
+        school.website || null,
+        school.current_plan_id || null
+      );
+    } catch {}
+  }
+
+  return school;
 }
 
 /**
@@ -99,40 +191,80 @@ export async function createImpersonationSessionPg(
 }
 
 /**
- * Validates a session token asynchronously against PostgreSQL
+ * Validates a session token asynchronously against PostgreSQL.
+ * Optimized to execute at most 2 roundtrips on cache miss (1 JOIN + parallel roles/school)
+ * and 0 roundtrips on 15s warm cache hits, with instant invalidation on logout/switch/deactivation.
  */
 export async function validateSessionPg(
   token: string,
   poolClient?: pg.PoolClient
 ): Promise<SessionData | null> {
   if (!token || token.trim() === '') return null;
-  const pool = poolClient || getPgPool();
+  const now = Date.now();
 
+  if (!poolClient) {
+    const cached = sessionCache.get(token);
+    if (cached && cached.expiresAt > now) {
+      return cached.data;
+    }
+  }
+
+  const pool = poolClient || getPgPool();
   if (!pool) return null;
 
-  // 1. Query active session (with automatic retry on idle Neon socket reset)
-  const sessionRes = await execPg(
+  // 1. Single JOIN query for active session + active user (saves 1 full WAN roundtrip)
+  const sessionUserRes = await execPg(
     pool,
-    `SELECT * FROM sessions 
-     WHERE token = $1 AND expires_at > CURRENT_TIMESTAMP`,
+    `SELECT
+       s.id AS _session_id,
+       s.token AS _session_token,
+       s.user_id AS _session_user_id,
+       s.school_id AS _session_school_id,
+       s.impersonated_by AS _session_impersonated_by,
+       s.ip_address AS _session_ip_address,
+       s.user_agent AS _session_user_agent,
+       s.expires_at AS _session_expires_at,
+       u.*
+     FROM sessions s
+     JOIN users u ON u.id = s.user_id
+     WHERE s.token = $1
+       AND s.expires_at > CURRENT_TIMESTAMP
+       AND u.is_active = 1
+     LIMIT 1`,
     [token]
   );
 
-  if (sessionRes.rows.length === 0) return null;
-  const session = sessionRes.rows[0];
+  if (sessionUserRes.rows.length === 0) {
+    sessionCache.delete(token);
+    return null;
+  }
 
-  // 2. Query user
-  const userRes = await execPg(
-    pool,
-    `SELECT * FROM users WHERE id = $1 AND is_active = 1`,
-    [session.user_id]
-  );
+  const row = sessionUserRes.rows[0];
+  const session = {
+    id: row._session_id,
+    token: row._session_token,
+    user_id: row._session_user_id,
+    school_id: row._session_school_id,
+    impersonated_by: row._session_impersonated_by,
+    ip_address: row._session_ip_address,
+    user_agent: row._session_user_agent,
+    expires_at: row._session_expires_at,
+  };
+  const user: UserRecord = {
+    id: row.id,
+    email: row.email,
+    password_hash: row.password_hash,
+    salt: row.salt,
+    full_name: row.full_name,
+    phone: row.phone,
+    is_platform_admin: row.is_platform_admin,
+    is_active: row.is_active,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  } as UserRecord;
 
-  if (userRes.rows.length === 0) return null;
-  const user: UserRecord = userRes.rows[0];
-
-  // 3. Query user roles with school details
-  const rolesRes = await execPg(
+  // 2. Fetch user roles and (if known) school record in parallel
+  const rolesPromise = execPg(
     pool,
     `SELECT ur.*, r.name as role_name, r.display_name as role_display_name, r.scope as role_scope,
             s.name as school_name, s.status as school_status
@@ -143,9 +275,20 @@ export async function validateSessionPg(
      ORDER BY ur.is_primary DESC, ur.created_at ASC`,
     [user.id]
   );
-  const roles: UserRoleRecord[] = rolesRes.rows;
+  const schoolPromise =
+    session.school_id && !poolClient
+      ? getSchoolCachedPg(session.school_id).catch(() => null)
+      : session.school_id
+        ? execPg(pool, 'SELECT * FROM schools WHERE id = $1', [session.school_id])
+            .then((r) => r.rows[0] || null)
+            .catch(() => null)
+        : Promise.resolve(null);
 
-  // 4. Derive active school tenant context
+  const [rolesRes, prefetchedSchool] = await Promise.all([rolesPromise, schoolPromise]);
+  const roles: UserRoleRecord[] = rolesRes.rows;
+  let schoolRecord: any = prefetchedSchool;
+
+  // 3. Derive active school tenant context
   let resolvedSchoolId = session.school_id;
   if (!resolvedSchoolId && user.is_platform_admin !== 1 && roles.length > 0) {
     const primarySchoolRole = roles.find((r) => r.school_id !== null);
@@ -154,10 +297,13 @@ export async function validateSessionPg(
       pool
         .query('UPDATE sessions SET school_id = $1 WHERE id = $2', [resolvedSchoolId, session.id])
         .catch(() => {});
+      if (!schoolRecord && !poolClient) {
+        schoolRecord = await getSchoolCachedPg(resolvedSchoolId).catch(() => null);
+      }
     }
   }
 
-  // 5. Sliding session extension (bump back to 7 days if < 5 days remaining)
+  // 4. Sliding session extension (non-blocking)
   pool
     .query(
       `UPDATE sessions 
@@ -167,7 +313,7 @@ export async function validateSessionPg(
     )
     .catch(() => {});
 
-  // 6. Non-destructive local SQLite cache sync (NEVER use INSERT OR REPLACE on schools/users as that fires ON DELETE CASCADE!)
+  // 5. Lightweight local SQLite fallback sync (zero extra PG roundtrips!)
   try {
     cacheDb.prepare(`
       INSERT INTO users (id, email, password_hash, salt, full_name, phone, is_platform_admin, is_active, created_at)
@@ -191,74 +337,6 @@ export async function validateSessionPg(
       user.is_active,
       user.created_at ? new Date(user.created_at).toISOString() : new Date().toISOString()
     );
-
-    if (resolvedSchoolId) {
-      const schRes = await pool.query('SELECT * FROM schools WHERE id = $1', [resolvedSchoolId]);
-      if (schRes.rows.length > 0) {
-        const s = schRes.rows[0];
-        cacheDb.prepare(`
-          INSERT INTO schools (id, name, slug, type, status, address, state, lga, phone, email, current_plan_id)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(id) DO UPDATE SET
-            name = excluded.name,
-            status = excluded.status,
-            address = excluded.address,
-            state = excluded.state,
-            lga = excluded.lga,
-            phone = excluded.phone,
-            email = excluded.email,
-            current_plan_id = COALESCE(excluded.current_plan_id, schools.current_plan_id)
-        `).run(
-          s.id,
-          s.name,
-          s.slug,
-          s.type || 'MIXED',
-          s.status || 'TRIAL',
-          s.address || '',
-          s.state || '',
-          s.lga || '',
-          s.phone || '',
-          s.email || '',
-          s.current_plan_id || null
-        );
-      }
-
-      const setRes = await pool.query('SELECT * FROM school_settings WHERE school_id = $1', [resolvedSchoolId]);
-      if (setRes.rows.length > 0) {
-        const st = setRes.rows[0];
-        cacheDb.prepare(`
-          INSERT INTO school_settings (
-            id, school_id, currency, currency_symbol, current_academic_session, current_term,
-            payment_notification_email, portal_subdomain, institution_category, academic_cycle_type,
-            cycle_labels_json, grading_mode, terminology_json
-          )
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(school_id) DO UPDATE SET
-            current_academic_session = COALESCE(excluded.current_academic_session, school_settings.current_academic_session),
-            current_term = COALESCE(excluded.current_term, school_settings.current_term),
-            portal_subdomain = COALESCE(excluded.portal_subdomain, school_settings.portal_subdomain),
-            institution_category = COALESCE(excluded.institution_category, school_settings.institution_category),
-            academic_cycle_type = COALESCE(excluded.academic_cycle_type, school_settings.academic_cycle_type),
-            cycle_labels_json = COALESCE(excluded.cycle_labels_json, school_settings.cycle_labels_json),
-            grading_mode = COALESCE(excluded.grading_mode, school_settings.grading_mode),
-            terminology_json = COALESCE(excluded.terminology_json, school_settings.terminology_json)
-        `).run(
-          st.id,
-          st.school_id,
-          st.currency || 'NGN',
-          st.currency_symbol || '₦',
-          st.current_academic_session || '2024/2025',
-          st.current_term || '1st Term',
-          st.payment_notification_email || null,
-          st.portal_subdomain || null,
-          st.institution_category || 'K12',
-          st.academic_cycle_type || 'TERM',
-          st.cycle_labels_json || null,
-          st.grading_mode || 'PERCENTAGE',
-          st.terminology_json || null
-        );
-      }
-    }
 
     for (const r of roles) {
       try {
@@ -288,16 +366,26 @@ export async function validateSessionPg(
       session.user_agent || null,
       session.expires_at ? new Date(session.expires_at).toISOString() : new Date(Date.now() + 7 * 86400000).toISOString()
     );
-  } catch (syncErr) {
+  } catch {
     // Non-blocking cache sync
   }
 
-  return {
+  const result: SessionData = {
     user,
     schoolId: resolvedSchoolId,
     roles,
     impersonatedBy: session.impersonated_by || null,
+    school: schoolRecord || null,
   };
+
+  if (!poolClient) {
+    if (sessionCache.size >= MAX_CACHE_ENTRIES) {
+      sessionCache.clear();
+    }
+    sessionCache.set(token, { data: result, expiresAt: now + SESSION_CACHE_TTL_MS });
+  }
+
+  return result;
 }
 
 /**
@@ -307,6 +395,7 @@ export async function destroySessionPg(
   token: string,
   poolClient?: pg.PoolClient
 ): Promise<void> {
+  invalidateSessionCache(token);
   const pool = poolClient || getPgPool();
   if (!pool) return;
 
