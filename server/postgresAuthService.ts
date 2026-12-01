@@ -42,8 +42,8 @@ export interface SessionData {
   school?: { id: string; status: string; name: string; [key: string]: any } | null;
 }
 
-const SESSION_CACHE_TTL_MS = 15_000;
-const SCHOOL_CACHE_TTL_MS = 15_000;
+const SESSION_CACHE_TTL_MS = 45_000;
+const SCHOOL_CACHE_TTL_MS = 45_000;
 const MAX_CACHE_ENTRIES = 500;
 const SQLITE_SYNC_INTERVAL_MS = 5 * 60 * 1000;
 

@@ -1547,6 +1547,7 @@ export const OpenPublicCBTHub: React.FC<OpenPublicCBTHubProps> = ({ onBackToScho
               <img
                 src={openCbtHeroImg}
                 alt="Independent student completing a standardized computer-based assessment"
+                decoding="async"
                 onError={() => setHeroImgFailed(true)}
                 className="w-full h-full object-cover"
               />

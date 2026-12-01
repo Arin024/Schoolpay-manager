@@ -369,12 +369,6 @@ export async function initDatabase() {
             'ALTER TABLE invoice_discounts ADD COLUMN IF NOT EXISTS percentage NUMERIC DEFAULT 0',
             'ALTER TABLE invoice_discounts ADD COLUMN IF NOT EXISTS authorized_by VARCHAR(64)',
           ];
-          // Execute idempotent column adjustments in parallel batches to speed up cold start
-          const activePool = pgPool;
-          for (let i = 0; i < alterStatements.length; i += 6) {
-            const batch = alterStatements.slice(i, i + 6);
-            await Promise.allSettled(batch.map((stmt) => activePool.query(stmt)));
-          }
 
           // Strictly non-destructive composite performance indexes for hot multi-tenant lookups
           const perfIndexStatements = [
@@ -395,13 +389,7 @@ export async function initDatabase() {
             'CREATE INDEX IF NOT EXISTS idx_perf_session_rc_school_student ON session_report_cards(school_id, student_id, status)',
             'CREATE INDEX IF NOT EXISTS idx_perf_subjects_school_class ON subjects(school_id, class_id)',
           ];
-          for (let i = 0; i < perfIndexStatements.length; i += 6) {
-            const batch = perfIndexStatements.slice(i, i + 6);
-            await Promise.allSettled(batch.map((stmt) => activePool.query(stmt)));
-          }
 
-          // Execute idempotent PostgreSQL migrations 005–015 with per-file isolation
-          // so a notice in any earlier migration can NEVER prevent later migrations (e.g. 015 CBT) from applying.
           const pgMigrationFiles = [
             'migrations/005_performance_parent_portal.sql',
             'migrations/006_session_report_cards.sql',
@@ -415,15 +403,74 @@ export async function initDatabase() {
             'migrations/014_flexible_subjects_code_scope.sql',
             'migrations/015_ai_cbt_rewards_and_open_cbt.sql',
           ];
+
+          // Compute deterministic schema fingerprint so warm/subsequent cold starts skip ~68 redundant DDL queries
+          const fpHash = crypto.createHash('sha256');
+          fpHash.update(alterStatements.join('\n'));
+          fpHash.update(perfIndexStatements.join('\n'));
+          const migrationPayloads: Array<{ relPath: string; sql: string }> = [];
           for (const relMigPath of pgMigrationFiles) {
             const fullMigPath = path.resolve(process.cwd(), relMigPath);
             if (!fs.existsSync(fullMigPath)) continue;
-            try {
-              const migSql = fs.readFileSync(fullMigPath, 'utf8');
-              await client.query(migSql);
-              console.log(`[Neon PostgreSQL] Verified/applied migration ${relMigPath}`);
-            } catch (migErr: any) {
-              console.warn(`[Neon PostgreSQL Migration Notice] ${relMigPath}:`, migErr?.message);
+            const migSql = fs.readFileSync(fullMigPath, 'utf8');
+            fpHash.update(relMigPath + ':' + migSql);
+            migrationPayloads.push({ relPath: relMigPath, sql: migSql });
+          }
+          const targetFingerprint = fpHash.digest('hex');
+
+          let schemaAlreadySynced = false;
+          try {
+            await client.query(`
+              CREATE TABLE IF NOT EXISTS app_schema_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+              )
+            `);
+            const metaRes = await client.query(
+              `SELECT value FROM app_schema_meta WHERE key = 'neon_schema_fingerprint' LIMIT 1`
+            );
+            if (metaRes.rows[0]?.value === targetFingerprint) {
+              schemaAlreadySynced = true;
+              console.log('[Neon PostgreSQL] Schema fingerprint matched — fast-path boot enabled.');
+            }
+          } catch {
+            schemaAlreadySynced = false;
+          }
+
+          if (!schemaAlreadySynced) {
+            // Execute idempotent column adjustments & indexes in parallel batches
+            const activePool = pgPool;
+            for (let i = 0; i < alterStatements.length; i += 8) {
+              const batch = alterStatements.slice(i, i + 8);
+              await Promise.allSettled(batch.map((stmt) => activePool.query(stmt)));
+            }
+            for (let i = 0; i < perfIndexStatements.length; i += 8) {
+              const batch = perfIndexStatements.slice(i, i + 8);
+              await Promise.allSettled(batch.map((stmt) => activePool.query(stmt)));
+            }
+
+            // Execute idempotent PostgreSQL migrations 005–015 with per-file isolation
+            let allMigSucceeded = true;
+            for (const { relPath, sql } of migrationPayloads) {
+              try {
+                await client.query(sql);
+                console.log(`[Neon PostgreSQL] Verified/applied migration ${relPath}`);
+              } catch (migErr: any) {
+                allMigSucceeded = false;
+                console.warn(`[Neon PostgreSQL Migration Notice] ${relPath}:`, migErr?.message);
+              }
+            }
+
+            if (allMigSucceeded) {
+              try {
+                await client.query(
+                  `INSERT INTO app_schema_meta (key, value, updated_at)
+                   VALUES ('neon_schema_fingerprint', $1, CURRENT_TIMESTAMP)
+                   ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = CURRENT_TIMESTAMP`,
+                  [targetFingerprint]
+                );
+              } catch {}
             }
           }
         } finally {
@@ -475,12 +522,23 @@ export async function initDatabase() {
     setInitialSeedingState(false);
   }
 
-  // 12b. Non-destructive backfill of unique portal subdomains & default website profiles for existing schools
-  await backfillSchoolSubdomainsAndWebsiteProfiles();
-
-  // 12c. Non-destructive backfill of unique Staff Login Codes (<PREFIX>/STF/<YEAR>/<0001>) & user links
-  const { backfillAllSchoolsStaffCodesAndLinks } = await import('./staffCodeService.ts');
-  await backfillAllSchoolsStaffCodesAndLinks();
+  // 12b & 12c. Schedule non-destructive legacy backfills asynchronously so server opens PORT immediately
+  const runDeferredBackfills = async () => {
+    try {
+      await backfillSchoolSubdomainsAndWebsiteProfiles();
+    } catch (e: any) {
+      console.warn('[Deferred Subdomain Backfill Notice]', e?.message);
+    }
+    try {
+      const { backfillAllSchoolsStaffCodesAndLinks } = await import('./staffCodeService.ts');
+      await backfillAllSchoolsStaffCodesAndLinks();
+    } catch (e: any) {
+      console.warn('[Deferred Staff Code Backfill Notice]', e?.message);
+    }
+  };
+  setImmediate(() => {
+    void runDeferredBackfills();
+  });
 
   // 13. Start automated daily backup scheduler
   startAutomaticBackupScheduler();
@@ -488,67 +546,85 @@ export async function initDatabase() {
 
 async function hydrateSqliteFromPostgres() {
   if (!pgPool) return;
+  const activePool = pgPool;
+  const startMs = Date.now();
 
-  const client = await pgPool.connect();
   try {
-    const countCheck = await client.query('SELECT count(*) as count FROM schools');
+    const countCheck = await activePool.query('SELECT count(*) as count FROM schools');
     const schoolCount = parseInt(countCheck.rows[0].count, 10);
 
     if (schoolCount > 0) {
-      console.log(`[Hydration] Synchronizing ${schoolCount} authoritative school tenants from Neon PostgreSQL to local engine...`);
+      console.log(`[Hydration] Synchronizing ${schoolCount} authoritative school tenants from Neon PostgreSQL in parallel batches...`);
       rawDb.exec('PRAGMA foreign_keys = OFF;');
 
-      for (const table of MIGRATION_ORDER) {
+      const BATCH_SIZE = 500;
+      const CONCURRENCY = 8;
+
+      const writeRowsToSqlite = (table: string, rows: any[]) => {
+        if (!rows.length) return;
+        const sqCols = (rawDb.prepare(`PRAGMA table_info("${table}")`).all() as any[]).map((c) => c.name);
+        const pgCols = Object.keys(rows[0]);
+        const commonCols = pgCols.filter((c) => sqCols.includes(c));
+        if (commonCols.length === 0) return;
+
+        const colList = commonCols.map((c) => `"${c}"`).join(', ');
+        const placeholders = commonCols.map(() => '?').join(', ');
+        const insertStmt = rawDb.prepare(`INSERT OR REPLACE INTO "${table}" (${colList}) VALUES (${placeholders})`);
+
+        rawDb.exec('BEGIN TRANSACTION;');
         try {
-          // Memory-safe batch hydration: process in pages of 500 to keep heap allocations minimal
-          const BATCH_SIZE = 500;
-          let offset = 0;
-          let hasMore = true;
-
-          while (hasMore) {
-            const res = await client.query(`SELECT * FROM "${table}" ORDER BY 1 LIMIT ${BATCH_SIZE} OFFSET ${offset}`);
-            if (res.rows.length === 0) {
-              hasMore = false;
-              break;
-            }
-
-            const sqCols = (rawDb.prepare(`PRAGMA table_info("${table}")`).all() as any[]).map((c) => c.name);
-            const pgCols = Object.keys(res.rows[0]);
-            const commonCols = pgCols.filter((c) => sqCols.includes(c));
-
-            if (commonCols.length > 0) {
-              const colList = commonCols.map((c) => `"${c}"`).join(', ');
-              const placeholders = commonCols.map(() => '?').join(', ');
-              const insertStmt = rawDb.prepare(`INSERT OR REPLACE INTO "${table}" (${colList}) VALUES (${placeholders})`);
-
-              // Wrap batch in an internal SQLite transaction for 100x faster execution and zero lock contention
-              rawDb.exec('BEGIN TRANSACTION;');
-              for (const row of res.rows) {
-                const vals = commonCols.map((c) => {
-                  let val = row[c];
-                  if (val instanceof Date) return val.toISOString();
-                  if (typeof val === 'object' && val !== null) return JSON.stringify(val);
-                  if (val === undefined) return null;
-                  return val;
-                });
-                insertStmt.run(...vals);
-              }
-              rawDb.exec('COMMIT;');
-            }
-
-            if (res.rows.length < BATCH_SIZE) {
-              hasMore = false;
-            } else {
-              offset += BATCH_SIZE;
-            }
+          for (const row of rows) {
+            const vals = commonCols.map((c) => {
+              const val = row[c];
+              if (val instanceof Date) return val.toISOString();
+              if (typeof val === 'object' && val !== null) return JSON.stringify(val);
+              if (val === undefined) return null;
+              return val;
+            });
+            insertStmt.run(...vals);
           }
-        } catch (e: any) {
-          // Table might not exist yet or be empty
+          rawDb.exec('COMMIT;');
+        } catch (err) {
+          try { rawDb.exec('ROLLBACK;'); } catch {}
+          throw err;
+        }
+      };
+
+      // Fetch first page (up to 500 rows) of up to 8 tables in parallel, then paginate any large tables
+      for (let i = 0; i < MIGRATION_ORDER.length; i += CONCURRENCY) {
+        const tableBatch = MIGRATION_ORDER.slice(i, i + CONCURRENCY);
+        const results = await Promise.allSettled(
+          tableBatch.map(async (table) => {
+            const res = await activePool.query(`SELECT * FROM "${table}" ORDER BY 1 LIMIT ${BATCH_SIZE} OFFSET 0`);
+            return { table, rows: res.rows };
+          })
+        );
+
+        for (const r of results) {
+          if (r.status !== 'fulfilled' || r.value.rows.length === 0) continue;
+          const { table, rows } = r.value;
+          try {
+            writeRowsToSqlite(table, rows);
+            if (rows.length === BATCH_SIZE) {
+              let offset = BATCH_SIZE;
+              while (true) {
+                const pageRes = await activePool.query(
+                  `SELECT * FROM "${table}" ORDER BY 1 LIMIT ${BATCH_SIZE} OFFSET ${offset}`
+                );
+                if (pageRes.rows.length === 0) break;
+                writeRowsToSqlite(table, pageRes.rows);
+                if (pageRes.rows.length < BATCH_SIZE) break;
+                offset += BATCH_SIZE;
+              }
+            }
+          } catch {
+            // Table might not exist in local schema yet; skip cleanly
+          }
         }
       }
 
       rawDb.exec('PRAGMA foreign_keys = ON;');
-      console.log('[Hydration] Neon PostgreSQL authoritative synchronization complete!');
+      console.log(`[Hydration] Neon PostgreSQL synchronization complete in ${Date.now() - startMs}ms!`);
     }
   } catch (err: any) {
     console.warn('[Hydration Warning]', err.message);
@@ -556,7 +632,6 @@ async function hydrateSqliteFromPostgres() {
     try {
       rawDb.exec('PRAGMA foreign_keys = ON;');
     } catch {}
-    client.release();
   }
 }
 

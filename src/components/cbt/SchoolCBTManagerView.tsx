@@ -179,6 +179,7 @@ export const SchoolCBTManagerView: React.FC<SchoolCBTManagerViewProps> = ({ isAd
   >([]);
   const [leaderboard, setLeaderboard] = useState<CbtLeaderboardEntry[]>([]);
   const [leaderboardClassFilter, setLeaderboardClassFilter] = useState('ALL');
+  const [rewardsLoaded, setRewardsLoaded] = useState(false);
   const [directoryTab, setDirectoryTab] = useState<'exams' | 'rewards'>('exams');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -333,14 +334,12 @@ export const SchoolCBTManagerView: React.FC<SchoolCBTManagerViewProps> = ({ isAd
   const loadDirectory = async (initializeDefaults = false) => {
     setLoading(true);
     try {
-      const [examsRes, clsRes, subRes, perfExamsRes, catalogRes, lbRes, studRes] = await Promise.all([
+      const [examsRes, clsRes, subRes, perfExamsRes, catalogRes] = await Promise.all([
         api.getCbtExams(),
         api.getSchoolClasses().catch(() => ({ classes: [] })),
         api.getSubjects().catch(() => ({ subjects: [] })),
         api.getExaminations().catch(() => ({ examinations: [] })),
         api.getCbtCurriculumCatalog().catch(() => ({ standards: [], stages: [], classStageHints: [] })),
-        api.getCbtRewardsLeaderboard().catch(() => ({ leaderboard: [] })),
-        api.getSchoolStudents({ limit: 500 }).catch(() => ({ students: [] })),
       ]);
       const loadedClasses = clsRes.classes || [];
       const loadedSubjects = subRes.subjects || [];
@@ -355,8 +354,6 @@ export const SchoolCBTManagerView: React.FC<SchoolCBTManagerViewProps> = ({ isAd
       setCurriculumStandards(catalogRes.standards || []);
       setEducationStages(loadedStages);
       setClassStageHints(loadedHints);
-      setLeaderboard(lbRes.leaderboard || []);
-      setStudents((studRes as any)?.students || []);
 
       if (initializeDefaults) {
         const firstClass = loadedClasses[0];
@@ -390,8 +387,17 @@ export const SchoolCBTManagerView: React.FC<SchoolCBTManagerViewProps> = ({ isAd
   const loadLeaderboard = async (clsId: string) => {
     setLeaderboardClassFilter(clsId);
     try {
-      const res = await api.getCbtRewardsLeaderboard(clsId);
+      const [res, studRes] = await Promise.all([
+        api.getCbtRewardsLeaderboard(clsId),
+        students.length === 0
+          ? api.getSchoolStudents({ limit: 500 }).catch(() => ({ students: [] }))
+          : Promise.resolve(null),
+      ]);
       setLeaderboard(res.leaderboard || []);
+      if (studRes && Array.isArray((studRes as any).students)) {
+        setStudents((studRes as any).students);
+      }
+      setRewardsLoaded(true);
     } catch {}
   };
 
@@ -2757,7 +2763,7 @@ export const SchoolCBTManagerView: React.FC<SchoolCBTManagerViewProps> = ({ isAd
               }`}
             >
               <Trophy className="w-3.5 h-3.5" />
-              <span>Honor Roll &amp; Rewards ({leaderboard.length})</span>
+              <span>Honor Roll &amp; Rewards{rewardsLoaded ? ` (${leaderboard.length})` : ''}</span>
             </button>
           </div>
 

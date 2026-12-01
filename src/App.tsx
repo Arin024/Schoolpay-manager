@@ -4,7 +4,6 @@ import { AuthProvider, useAuth } from './context/AuthContext.js';
 import { api } from './services/api.js';
 import { Header } from './components/common/Header.js';
 import { Footer } from './components/common/Footer.js';
-import { LoginForm } from './components/auth/LoginForm.js';
 import { OfflineIndicator } from './components/common/OfflineIndicator.js';
 import { CookieConsentBanner } from './components/common/CookieConsentBanner.js';
 import { StickyMobileCTA } from './components/common/StickyMobileCTA.js';
@@ -19,7 +18,8 @@ function lazyNamed<T extends Record<string, any>, K extends keyof T>(
   return lazy(() => loader().then((m) => ({ default: m[exportName] }))) as React.LazyExoticComponent<T[K]>;
 }
 
-// Lazily loaded secondary auth/modal/legal views
+// Lazily loaded auth/modal/legal views (keeps initial JS bundle lean for logged-in dashboards & Open CBT visitors)
+const LoginForm = lazyNamed(() => import('./components/auth/LoginForm.js'), 'LoginForm');
 const RegisterForm = lazyNamed(() => import('./components/auth/RegisterForm.js'), 'RegisterForm');
 const ForgotPasswordModal = lazyNamed(() => import('./components/auth/ForgotPasswordModal.js'), 'ForgotPasswordModal');
 const SecuritySettingsModal = lazyNamed(() => import('./components/auth/SecuritySettingsModal.js'), 'SecuritySettingsModal');
@@ -255,9 +255,21 @@ const AppContent: React.FC = () => {
       });
   }, [isSuperAdmin, user?.id]);
 
-  // Auto-resolve school portal when visiting a branded school subdomain (e.g. brightstars.bursariq.com.ng)
+  // Auto-resolve school portal ONLY when visiting a branded school subdomain or custom domain
+  // (Skips the unneeded network roundtrip on main apex/www/preview hosts)
   useEffect(() => {
     if (user || portalSlug) return;
+    const host = (typeof window !== 'undefined' ? window.location.hostname : '').toLowerCase();
+    const isStandardMainHost =
+      !host ||
+      host === 'www.bursariq.com.ng' ||
+      host === 'bursariq.com.ng' ||
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host.endsWith('.run.app') ||
+      host.endsWith('.onrender.com') ||
+      host.endsWith('.vercel.app');
+    if (isStandardMainHost) return;
     api
       .getPublicPortalContext()
       .then((res) => {

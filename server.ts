@@ -54,6 +54,20 @@ async function startServer() {
     })
   );
 
+  // Fast-path immutable static assets (/assets/*) BEFORE body-parsers, DB guards, and API middlewares
+  const distAssetsDir = path.resolve(process.cwd(), 'dist', 'assets');
+  if (fs.existsSync(distAssetsDir)) {
+    app.use(
+      '/assets',
+      express.static(distAssetsDir, {
+        etag: true,
+        lastModified: true,
+        immutable: true,
+        maxAge: '1y',
+      })
+    );
+  }
+
   // Strict CORS Allowlist Middleware for multi-domain support (bursariq.com.ng, subdomains, cloud run, localhost)
   const extraAllowedOrigins = (process.env.ALLOWED_ORIGINS || '')
     .split(',')

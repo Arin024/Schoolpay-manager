@@ -201,10 +201,34 @@ async function fetchWithTimeout(
 export interface SafeFetchOptions extends RequestInit {
   timeoutMs?: number;
   maxRetries?: number;
+  bypassCache?: boolean;
+}
+
+const READ_CACHE_TTL_MS = 20_000;
+const MAX_READ_CACHE_ENTRIES = 60;
+const apiReadCache = new Map<string, { expiresAt: number; data: any }>();
+const inFlightGetRequests = new Map<string, Promise<any>>();
+
+function isCacheableReferenceGetUrl(url: string): boolean {
+  const path = url.split('?')[0].toLowerCase();
+  return (
+    path.endsWith('/open-cbt/catalog') ||
+    path.endsWith('/cbt/curriculum-catalog') ||
+    path.endsWith('/classes') ||
+    path.endsWith('/subjects') ||
+    path.endsWith('/academic-sessions') ||
+    path.endsWith('/examinations') ||
+    path.endsWith('/public/resolve-host') ||
+    path.endsWith('/school/settings')
+  );
+}
+
+export function clearApiReadCache(): void {
+  apiReadCache.clear();
 }
 
 export async function safeFetch<T = any>(url: string, options?: SafeFetchOptions): Promise<T> {
-  const { timeoutMs, maxRetries, ...fetchInit } = options || {};
+  const { timeoutMs, maxRetries, bypassCache, ...fetchInit } = options || {};
   const headers = new Headers(fetchInit.headers || {});
   if (!headers.has('Accept')) {
     headers.set('Accept', 'application/json');
@@ -216,6 +240,35 @@ export async function safeFetch<T = any>(url: string, options?: SafeFetchOptions
 
   const method = (mergedOptions.method || 'GET').toUpperCase();
   const isIdempotentRead = method === 'GET' || method === 'HEAD';
+
+  // Invalidate cached reference GET responses immediately on any mutating request so data is never stale
+  if (!isIdempotentRead) {
+    apiReadCache.clear();
+  }
+
+  let activeUrl = resolveRequestUrl(url);
+
+  // Scoped tenant-aware cache key (includes token prefix + X-School-Id so multi-tenant isolation is preserved)
+  const canUseReadCache = method === 'GET' && !bypassCache && !mergedOptions.signal && isCacheableReferenceGetUrl(url);
+  const cacheKey = canUseReadCache
+    ? `${activeUrl}::${(headers.get('Authorization') || '').slice(-16)}::${headers.get('X-School-Id') || ''}`
+    : null;
+
+  if (cacheKey) {
+    const cached = apiReadCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.data as T;
+    }
+    if (cached) {
+      apiReadCache.delete(cacheKey);
+    }
+    const existingInFlight = inFlightGetRequests.get(cacheKey);
+    if (existingInFlight) {
+      return existingInFlight as Promise<T>;
+    }
+  }
+
+  const executeRequest = async (): Promise<T> => {
   const isSafeRetryPost = method === 'POST' && isSafeRetryablePostPath(url);
   const allowedRetries =
     typeof maxRetries === 'number'
@@ -225,8 +278,6 @@ export async function safeFetch<T = any>(url: string, options?: SafeFetchOptions
       : isSafeRetryPost
       ? 1
       : 0;
-
-  let activeUrl = resolveRequestUrl(url);
 
   for (let attempt = 0; attempt <= allowedRetries; attempt++) {
     // Give Render cold-start retries slightly longer window so wake-ups succeed seamlessly
@@ -348,6 +399,30 @@ export async function safeFetch<T = any>(url: string, options?: SafeFetchOptions
     {},
     'NETWORK_ERROR'
   );
+  };
+
+  if (!cacheKey) {
+    return executeRequest();
+  }
+
+  const pending = executeRequest()
+    .then((result) => {
+      if (apiReadCache.size >= MAX_READ_CACHE_ENTRIES) {
+        const oldestKey = apiReadCache.keys().next().value;
+        if (oldestKey) apiReadCache.delete(oldestKey);
+      }
+      apiReadCache.set(cacheKey, {
+        expiresAt: Date.now() + READ_CACHE_TTL_MS,
+        data: result,
+      });
+      return result;
+    })
+    .finally(() => {
+      inFlightGetRequests.delete(cacheKey);
+    });
+
+  inFlightGetRequests.set(cacheKey, pending);
+  return pending;
 }
 
 const memoryStorageFallback = new Map<string, string>();
