@@ -4164,4 +4164,273 @@ export const api = {
       body: JSON.stringify(payload),
     });
   },
+
+  // ==========================================================================
+  // SCHOOL AI CURRICULUM-STANDARD CBT & STUDENT REWARDS
+  // ==========================================================================
+
+  async getCbtCurriculumCatalog(): Promise<{
+    success: boolean;
+    standards: import('../types').CbtCurriculumStandardSpec[];
+    stages: import('../types').CbtEducationStageSpec[];
+    classStageHints: Array<{
+      class_id: string;
+      class_name: string;
+      stage: string;
+      ageRange: string;
+      classLabel: string;
+    }>;
+  }> {
+    return safeFetch(`${API_BASE}/cbt/curriculum-catalog`, {
+      headers: getAuthHeaders(),
+    });
+  },
+
+  async autoGenerateCbtExam(payload: {
+    title?: string;
+    class_id?: string | null;
+    class_name?: string;
+    class_arm_id?: string | null;
+    subject_id?: string | null;
+    subject_name: string;
+    curriculum_standard: string;
+    education_stage: string;
+    target_age_range?: string;
+    difficulty_level?: 'FOUNDATIONAL' | 'STANDARD' | 'HONORS';
+    question_count: number;
+    duration_minutes?: number;
+    pass_mark_percent?: number;
+    max_attempts?: number;
+    exam_mode?: string;
+    topic_focus?: string;
+    linked_examination_id?: string | null;
+    sync_score_target?: 'NONE' | 'CA' | 'EXAM';
+    auto_sync_to_results?: boolean;
+    rewards_enabled?: boolean;
+    show_result_immediately?: boolean;
+    show_correct_answers?: boolean;
+    publish_immediately?: boolean;
+    academic_session_id?: string | null;
+    term_id?: string | null;
+  }): Promise<{
+    success: boolean;
+    exam: import('../types').CbtExamItem;
+    questions: import('../types').CbtQuestionItem[];
+    generatedCount: number;
+    model?: string;
+    message: string;
+  }> {
+    return safeFetch(`${API_BASE}/cbt/auto-generate-exam`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify(payload),
+      timeoutMs: 120000,
+    });
+  },
+
+  async generateCbtQuestionsForExam(
+    examId: string,
+    payload: {
+      question_count: number;
+      curriculum_standard?: string;
+      education_stage?: string;
+      difficulty_level?: 'FOUNDATIONAL' | 'STANDARD' | 'HONORS';
+      topic_focus?: string;
+      replace_existing?: boolean;
+      marks_per_question?: number;
+    }
+  ): Promise<{
+    success: boolean;
+    generatedCount: number;
+    total_marks: number;
+    questions: import('../types').CbtQuestionItem[];
+    message: string;
+  }> {
+    return safeFetch(`${API_BASE}/cbt/exams/${encodeURIComponent(examId)}/generate-questions`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify(payload),
+      timeoutMs: 120000,
+    });
+  },
+
+  async regenerateSingleCbtQuestion(
+    examId: string,
+    questionId: string,
+    payload?: { topic_focus?: string }
+  ): Promise<{
+    success: boolean;
+    question: import('../types').CbtQuestionItem;
+    message: string;
+  }> {
+    return safeFetch(
+      `${API_BASE}/cbt/exams/${encodeURIComponent(examId)}/questions/${encodeURIComponent(questionId)}/regenerate`,
+      {
+        method: 'POST',
+        headers: getAuthHeaders(),
+        body: JSON.stringify(payload || {}),
+        timeoutMs: 90000,
+      }
+    );
+  },
+
+  async getCbtRewardsLeaderboard(classId?: string): Promise<{
+    success: boolean;
+    leaderboard: import('../types').CbtLeaderboardEntry[];
+  }> {
+    const qs = classId && classId !== 'ALL' ? `?class_id=${encodeURIComponent(classId)}` : '';
+    return safeFetch(`${API_BASE}/cbt/rewards/leaderboard${qs}`, {
+      headers: getAuthHeaders(),
+    });
+  },
+
+  async getStudentCbtRewards(): Promise<import('../types').CbtStudentRewardsResponse> {
+    return safeFetch(`${API_BASE}/cbt/student/rewards`, {
+      headers: getAuthHeaders(),
+    });
+  },
+
+  async awardCbtBonusMerit(payload: {
+    student_id: string;
+    badge_title: string;
+    xp_points: number;
+    stars: number;
+    notes?: string;
+  }): Promise<{
+    success: boolean;
+    message: string;
+    reward: any;
+  }> {
+    return safeFetch(`${API_BASE}/cbt/rewards/award`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify(payload),
+    });
+  },
+
+  // ==========================================================================
+  // STANDALONE OPEN PUBLIC CBT ASSESSMENT HUB (NO SCHOOL LOGIN · BACHS.IO)
+  // ==========================================================================
+
+  async getOpenCbtCatalog(): Promise<import('../types').OpenCbtCatalogResponse> {
+    return safeFetch(`${API_BASE}/open-cbt/catalog`);
+  },
+
+  async initializeOpenCbtCheckout(payload: {
+    package_code: 'SINGLE_EXAM' | 'SCHOLAR_5_PACK' | 'CHAMPION_MONTHLY';
+    candidate_name: string;
+    candidate_email: string;
+    candidate_phone?: string;
+    candidate_age?: number;
+    education_stage?: string;
+    class_level?: string;
+    curriculum_standard?: string;
+    preferred_subject?: string;
+    callback_url?: string;
+  }): Promise<{
+    success: boolean;
+    order_id: string;
+    internal_reference: string;
+    provider: string;
+    provider_reference: string;
+    authorization_url: string;
+    amount_naira: number;
+    package_name: string;
+    credits: number;
+    is_sandbox?: boolean;
+  }> {
+    return safeFetch(`${API_BASE}/open-cbt/checkout/initialize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async verifyOpenCbtCheckout(reference: string): Promise<{
+    success: boolean;
+    paid: boolean;
+    payment_status: string;
+    message?: string;
+    pass?: import('../types').OpenCbtPassInfo;
+  }> {
+    return safeFetch(`${API_BASE}/open-cbt/checkout/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reference }),
+    });
+  },
+
+  async lookupOpenCbtPass(passCode: string): Promise<{
+    success: boolean;
+    pass: import('../types').OpenCbtPassInfo;
+  }> {
+    return safeFetch(`${API_BASE}/open-cbt/pass/lookup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pass_code: passCode }),
+    });
+  },
+
+  async startOpenCbtExam(payload: {
+    candidate_name: string;
+    candidate_age?: number;
+    education_stage: string;
+    class_level: string;
+    subject_name: string;
+    curriculum_standard: string;
+    difficulty_level?: 'FOUNDATIONAL' | 'STANDARD' | 'HONORS';
+    topic_focus?: string;
+    pass_code?: string;
+    free_sample?: boolean;
+  }): Promise<import('../types').OpenCbtActiveSession> {
+    return safeFetch(`${API_BASE}/open-cbt/exams/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      timeoutMs: 120000,
+    });
+  },
+
+  async saveOpenCbtAnswer(
+    examId: string,
+    sessionToken: string,
+    payload: { question_id?: string; selected?: string; flagged?: boolean }
+  ): Promise<{
+    success: boolean;
+    auto_submitted?: boolean;
+    answered_count?: number;
+    remaining_seconds?: number;
+  }> {
+    return safeFetch(`${API_BASE}/open-cbt/exams/${encodeURIComponent(examId)}/answer`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Open-Cbt-Token': sessionToken,
+      },
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async submitOpenCbtExam(
+    examId: string,
+    sessionToken: string,
+    payload?: { answers?: Record<string, { selected?: string; flagged?: boolean }>; auto_submitted?: boolean }
+  ): Promise<import('../types').OpenCbtResultPayload> {
+    return safeFetch(`${API_BASE}/open-cbt/exams/${encodeURIComponent(examId)}/submit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Open-Cbt-Token': sessionToken,
+      },
+      body: JSON.stringify(payload || {}),
+    });
+  },
+
+  async verifyOpenCbtCertificate(certificateCode: string): Promise<{
+    success: boolean;
+    verified: boolean;
+    certificate: import('../types').OpenCbtVerifiedCertificate;
+  }> {
+    return safeFetch(`${API_BASE}/open-cbt/verify/${encodeURIComponent(certificateCode)}`);
+  },
 };

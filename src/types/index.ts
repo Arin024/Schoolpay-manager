@@ -1715,6 +1715,14 @@ export interface CbtExamItem {
   attempts_count?: number;
   completed_count?: number;
   avg_percentage?: number | null;
+  curriculum_standard?: string | null;
+  education_stage?: string | null;
+  target_age_range?: string | null;
+  difficulty_level?: string | null;
+  topic_focus?: string | null;
+  is_ai_generated?: number | boolean;
+  auto_sync_to_results?: number | boolean;
+  rewards_enabled?: number | boolean;
   created_at?: string;
   updated_at?: string;
 }
@@ -1734,6 +1742,10 @@ export interface CbtQuestionItem {
   option_e?: string | null;
   correct_answer?: string;
   explanation?: string | null;
+  topic_tag?: string | null;
+  cognitive_level?: string | null;
+  curriculum_standard?: string | null;
+  is_ai_generated?: number | boolean;
   marks: number;
 }
 
@@ -1767,6 +1779,13 @@ export interface CbtStudentExamItem {
   window_closed: boolean;
   can_start: boolean;
   active_attempt_id?: string | null;
+  curriculum_standard?: string | null;
+  education_stage?: string | null;
+  target_age_range?: string | null;
+  difficulty_level?: string | null;
+  is_ai_generated?: boolean;
+  auto_sync_to_results?: boolean;
+  rewards_enabled?: boolean;
   latest_submitted_attempt?: {
     id: string;
     status: string;
@@ -1776,6 +1795,11 @@ export interface CbtStudentExamItem {
     percentage: number | null;
     grade: string | null;
     passed: boolean | null;
+    xp_earned?: number | null;
+    reward_badge_label?: string | null;
+    reward_stars?: number | null;
+    certificate_code?: string | null;
+    synced_to_report_card?: boolean;
   } | null;
 }
 
@@ -1784,6 +1808,7 @@ export interface CbtStudentHistoryItem {
   cbt_exam_id: string;
   exam_title: string;
   subject_name: string;
+  curriculum_standard?: string | null;
   status: string;
   submitted_at?: string | null;
   time_spent_seconds: number;
@@ -1793,7 +1818,14 @@ export interface CbtStudentHistoryItem {
   max_score: number | null;
   percentage: number | null;
   grade: string | null;
+  international_band?: string | null;
   passed: boolean | null;
+  xp_earned?: number | null;
+  reward_tier?: string | null;
+  reward_badge_label?: string | null;
+  reward_stars?: number | null;
+  certificate_code?: string | null;
+  synced_to_report_card?: boolean;
   can_review: boolean;
   result_withheld: boolean;
 }
@@ -1845,6 +1877,8 @@ export interface CbtReviewItem {
   selected_answer: string | null;
   correct_answer: string;
   explanation?: string | null;
+  topic_tag?: string | null;
+  cognitive_level?: string | null;
   marks: number;
   earned_marks: number;
   is_correct: boolean;
@@ -1887,6 +1921,11 @@ export interface CbtExamResultsResponse {
     tab_switch_count: number;
     synced_to_report_card: boolean;
     synced_at?: string | null;
+    xp_earned?: number;
+    reward_tier?: string | null;
+    reward_badge_label?: string | null;
+    reward_stars?: number;
+    certificate_code?: string | null;
   }>;
   questionAnalytics: Array<{
     question_id: string;
@@ -1921,7 +1960,252 @@ export interface CbtParentResultItem {
   percentage: number;
   grade?: string | null;
   passed: boolean;
+  xp_earned?: number;
+  reward_badge_label?: string | null;
+  reward_stars?: number;
+  certificate_code?: string | null;
+  synced_to_report_card?: boolean;
   can_review: boolean;
+}
+
+export interface CbtTopicMasteryEntry {
+  topic: string;
+  total: number;
+  correct: number;
+  accuracyPercent: number;
+  masteryLevel: 'MASTERED' | 'DEVELOPING' | 'NEEDS_FOCUS';
+}
+
+export interface CbtCurriculumStandardSpec {
+  id: 'NERDC_NATIONAL' | 'CAMBRIDGE_INTERNATIONAL' | 'COMMON_CORE_US' | 'BLENDED_GLOBAL';
+  label: string;
+  shortLabel: string;
+  description: string;
+  authorityLine: string;
+}
+
+export interface CbtEducationStageSpec {
+  id: 'LOWER_PRIMARY' | 'UPPER_PRIMARY' | 'JUNIOR_SECONDARY' | 'SENIOR_SECONDARY';
+  label: string;
+  shortLabel: string;
+  ageRange: string;
+  description: string;
+  nationalBenchmark: string;
+  internationalBenchmark: string;
+  classLevels: Array<{ id: string; label: string; ageBand: string; internationalEquivalent: string }>;
+  subjects: string[];
+  recommendedQuestions: number;
+  recommendedDurationMinutes: number;
+}
+
+export interface CbtLeaderboardEntry {
+  rank: number;
+  student_id: string;
+  student_name: string;
+  class_id?: string | null;
+  class_name: string;
+  total_xp: number;
+  total_stars: number;
+  badges_count: number;
+  exams_completed: number;
+  avg_percentage: number | null;
+  best_percentage: number | null;
+  scholar_title: string;
+  last_awarded_at?: string | null;
+}
+
+export interface CbtStudentRewardsResponse {
+  success: boolean;
+  summary: {
+    total_xp: number;
+    total_stars: number;
+    badges_count: number;
+    school_rank: number | null;
+    total_ranked_students: number;
+    scholar_title: string;
+  };
+  rewards: Array<{
+    id: string;
+    reward_type: string;
+    reward_tier?: string | null;
+    badge_title: string;
+    xp_points: number;
+    stars: number;
+    certificate_code?: string | null;
+    exam_title?: string | null;
+    subject_name?: string | null;
+    awarded_by_name?: string | null;
+    notes?: string | null;
+    created_at?: string | null;
+  }>;
+}
+
+// ============================================================================
+// STANDALONE OPEN PUBLIC CBT ASSESSMENT HUB (OUTSIDE SCHOOL PORTAL · BACHS.IO)
+// ============================================================================
+
+export interface OpenCbtPackageSpec {
+  code: 'SINGLE_EXAM' | 'SCHOLAR_5_PACK' | 'CHAMPION_MONTHLY';
+  name: string;
+  audience: string;
+  priceNaira: number;
+  priceKobo: number;
+  credits: number;
+  questionsPerExam: number;
+  validityDays: number;
+  certificateIncluded: boolean;
+  highlights: string[];
+  popular?: boolean;
+}
+
+export interface OpenCbtCatalogResponse {
+  success: boolean;
+  hub: {
+    name: string;
+    tagline: string;
+    paymentProvider: string;
+    freeSampleQuestions: number;
+  };
+  standards: CbtCurriculumStandardSpec[];
+  stages: CbtEducationStageSpec[];
+  packages: OpenCbtPackageSpec[];
+}
+
+export interface OpenCbtPassInfo {
+  pass_code: string;
+  candidate_name: string;
+  candidate_email?: string | null;
+  package_code: string;
+  package_name: string;
+  payment_status: string;
+  credits_total: number;
+  credits_used: number;
+  credits_remaining: number;
+  questions_per_exam: number;
+  expires_at?: string | null;
+  is_expired?: boolean;
+  paid_at?: string | null;
+  recent_exams?: Array<{
+    id: string;
+    subject_name: string;
+    class_level: string;
+    curriculum_standard: string;
+    percentage: number | null;
+    grade: string | null;
+    international_band?: string | null;
+    reward_badge_label?: string | null;
+    certificate_code?: string | null;
+    submitted_at?: string | null;
+  }>;
+}
+
+export interface OpenCbtActiveSession {
+  success: boolean;
+  session_token: string;
+  remaining_seconds: number;
+  exam: {
+    id: string;
+    candidate_name: string;
+    candidate_age?: number | null;
+    education_stage: string;
+    education_stage_label: string;
+    class_level: string;
+    subject_name: string;
+    curriculum_standard: string;
+    curriculum_standard_label: string;
+    difficulty_level: string;
+    is_free_sample: boolean;
+    duration_minutes: number;
+    total_questions: number;
+    started_at: string;
+    expires_at: string;
+  };
+  questions: Array<{
+    id: string;
+    question_order: number;
+    question_text: string;
+    option_a: string;
+    option_b: string;
+    option_c: string;
+    option_d: string;
+    topic_tag?: string | null;
+    cognitive_level?: string | null;
+    marks: number;
+  }>;
+  credits_remaining?: number | null;
+}
+
+export interface OpenCbtResultPayload {
+  success: boolean;
+  result: {
+    exam_id: string;
+    candidate_name: string;
+    candidate_age?: number | null;
+    education_stage: string;
+    class_level: string;
+    subject_name: string;
+    curriculum_standard: string;
+    curriculum_standard_label: string;
+    difficulty_level: string;
+    is_free_sample: boolean;
+    status: string;
+    submitted_at: string;
+    time_spent_seconds: number;
+    total_questions: number;
+    answered_count: number;
+    correct_count: number;
+    wrong_count: number;
+    unanswered_count: number;
+    score_obtained: number;
+    max_score: number;
+    percentage: number;
+    grade: string;
+    international_band: string;
+    passed: boolean;
+    xp_earned: number;
+    reward: {
+      rewardTier: string;
+      badgeLabel: string;
+      xpEarned: number;
+      stars: number;
+      encouragement: string;
+    };
+    certificate_code?: string | null;
+    topic_breakdown: CbtTopicMasteryEntry[];
+  };
+  review: Array<{
+    question_id: string;
+    question_order: number;
+    question_text: string;
+    option_a: string;
+    option_b: string;
+    option_c: string;
+    option_d: string;
+    selected_answer: string | null;
+    correct_answer: string;
+    explanation?: string | null;
+    topic_tag?: string | null;
+    cognitive_level?: string | null;
+    is_correct: boolean;
+  }>;
+}
+
+export interface OpenCbtVerifiedCertificate {
+  certificate_code: string;
+  candidate_name: string;
+  class_level: string;
+  education_stage: string;
+  subject_name: string;
+  curriculum_standard: string;
+  difficulty_level: string;
+  percentage: number;
+  grade: string;
+  international_band: string;
+  reward_tier: string;
+  reward_badge_label: string;
+  reward_stars: number;
+  submitted_at: string;
+  issuer: string;
 }
 
 export interface ManagedResultRow {

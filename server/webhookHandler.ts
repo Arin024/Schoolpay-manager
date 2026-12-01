@@ -47,6 +47,8 @@ export async function handlePaymentWebhook(req: Request, res: Response) {
   let invoiceId = '';
   let studentId = '';
   let platformPaymentId = '';
+  let openCbtOrderId = '';
+  let orderType = '';
 
   // Extract metadata and fields depending on provider
   if (provider === 'PAYSTACK') {
@@ -61,6 +63,8 @@ export async function handlePaymentWebhook(req: Request, res: Response) {
     studentId = meta.student_id || '';
     internalReference = meta.internal_reference || '';
     platformPaymentId = meta.platform_payment_id || '';
+    openCbtOrderId = meta.open_cbt_order_id || '';
+    orderType = meta.order_type || '';
   } else if (provider === 'FLUTTERWAVE') {
     eventType = payload.event || payload['event.type'] || 'charge.completed';
     const data = payload.data || {};
@@ -73,6 +77,8 @@ export async function handlePaymentWebhook(req: Request, res: Response) {
     studentId = meta.student_id || '';
     internalReference = meta.internal_reference || '';
     platformPaymentId = meta.platform_payment_id || '';
+    openCbtOrderId = meta.open_cbt_order_id || '';
+    orderType = meta.order_type || '';
   } else if (provider === 'BACHS') {
     eventType = payload.event || 'payment.success';
     const data = payload.data || payload;
@@ -85,6 +91,8 @@ export async function handlePaymentWebhook(req: Request, res: Response) {
     studentId = meta.student_id || '';
     internalReference = meta.internal_reference || '';
     platformPaymentId = meta.platform_payment_id || '';
+    openCbtOrderId = meta.open_cbt_order_id || '';
+    orderType = meta.order_type || '';
   } else {
     // Generic / Sandbox webhook
     eventType = payload.event || 'payment.success';
@@ -97,6 +105,8 @@ export async function handlePaymentWebhook(req: Request, res: Response) {
     studentId = payload.student_id || meta.student_id || '';
     internalReference = payload.internal_reference || meta.internal_reference || '';
     platformPaymentId = payload.platform_payment_id || meta.platform_payment_id || '';
+    openCbtOrderId = payload.open_cbt_order_id || meta.open_cbt_order_id || '';
+    orderType = payload.order_type || meta.order_type || '';
   }
 
   const idempotencyKey = `${provider}:${providerReference}:${eventType}`;
@@ -107,19 +117,52 @@ export async function handlePaymentWebhook(req: Request, res: Response) {
     return res.status(200).json({ status: 'ignored', message: 'Webhook event has already been processed.' });
   }
 
-  // 2. Check if this is a Platform SaaS Subscription Payment
-  let platPaymentRow = null;
-  if (platformPaymentId) {
-    platPaymentRow = db.prepare('SELECT * FROM platform_payments WHERE id = ?').get(platformPaymentId) as any;
+  // 2. Check if this is a Platform SaaS Subscription Payment OR Open Public CBT Order
+  let openCbtOrderRow: any = null;
+  if (openCbtOrderId) {
+    openCbtOrderRow = db.prepare('SELECT * FROM public_cbt_orders WHERE id = ?').get(openCbtOrderId) as any;
+    if (!openCbtOrderRow && isPgConnected()) {
+      const pgRes = await queryPg('SELECT * FROM public_cbt_orders WHERE id = $1 LIMIT 1', [openCbtOrderId]);
+      if (pgRes && pgRes.rows.length > 0) openCbtOrderRow = pgRes.rows[0];
+    }
   }
-  if (!platPaymentRow && (providerReference || internalReference)) {
-    platPaymentRow = db.prepare(`
-      SELECT * FROM platform_payments
+  if (!openCbtOrderRow && (providerReference || internalReference)) {
+    openCbtOrderRow = db.prepare(`
+      SELECT * FROM public_cbt_orders
       WHERE provider_reference = ? OR internal_reference = ?
-    `).get(providerReference, internalReference) as any;
+      LIMIT 1
+    `).get(providerReference || '__none__', internalReference || '__none__') as any;
+    if (!openCbtOrderRow && isPgConnected()) {
+      const pgRes = await queryPg(`
+        SELECT * FROM public_cbt_orders
+        WHERE provider_reference = $1 OR internal_reference = $2
+        LIMIT 1
+      `, [providerReference || '__none__', internalReference || '__none__']);
+      if (pgRes && pgRes.rows.length > 0) openCbtOrderRow = pgRes.rows[0];
+    }
   }
 
-  const isPlatformSaaSPayment = Boolean(
+  const isOpenCbtOrder = Boolean(
+    openCbtOrderRow ||
+    openCbtOrderId ||
+    orderType === 'OPEN_CBT_ORDER' ||
+    (internalReference && internalReference.startsWith('OCBT-'))
+  );
+
+  let platPaymentRow = null;
+  if (!isOpenCbtOrder) {
+    if (platformPaymentId) {
+      platPaymentRow = db.prepare('SELECT * FROM platform_payments WHERE id = ?').get(platformPaymentId) as any;
+    }
+    if (!platPaymentRow && (providerReference || internalReference)) {
+      platPaymentRow = db.prepare(`
+        SELECT * FROM platform_payments
+        WHERE provider_reference = ? OR internal_reference = ?
+      `).get(providerReference, internalReference) as any;
+    }
+  }
+
+  const isPlatformSaaSPayment = !isOpenCbtOrder && Boolean(
     platPaymentRow ||
     platformPaymentId ||
     (internalReference && internalReference.startsWith('PLT-')) ||
@@ -164,6 +207,22 @@ export async function handlePaymentWebhook(req: Request, res: Response) {
   } catch (err: any) {
     db.prepare('UPDATE webhook_events SET status = ?, error_message = ? WHERE id = ?').run('FAILED', err.message, eventId);
     return res.status(400).json({ error: 'PROVIDER_ERROR', message: 'Unsupported or invalid webhook provider.' });
+  }
+
+  // ============================================================================
+  // BRANCH C: OPEN PUBLIC CBT PASS ORDER (Independent Candidate pays via Bachs.io)
+  // ============================================================================
+  if (isOpenCbtOrder) {
+    return processOpenCbtOrderWebhook({
+      res,
+      eventId,
+      provider,
+      providerReference,
+      amountKobo,
+      openCbtOrderRow,
+      eventType,
+      payload,
+    });
   }
 
   // ============================================================================
@@ -653,6 +712,114 @@ async function processPlatformSubscriptionWebhook(params: {
 }
 
 /**
+ * Handle Open Public CBT Pass Order Payment Webhook (Standalone, No School Tenant)
+ */
+async function processOpenCbtOrderWebhook(params: {
+  res: Response;
+  eventId: string;
+  provider: GatewayProvider;
+  providerReference: string;
+  amountKobo: number;
+  openCbtOrderRow: any;
+  eventType?: string;
+  payload?: any;
+}) {
+  const { res, eventId, provider, providerReference, amountKobo, openCbtOrderRow, eventType = 'payment.success', payload = {} } = params;
+
+  const isFailedEvent =
+    eventType.includes('failed') ||
+    eventType.includes('declined') ||
+    eventType.includes('cancelled') ||
+    payload?.status === 'failed' ||
+    payload?.data?.status === 'failed';
+
+  if (isFailedEvent) {
+    if (openCbtOrderRow) {
+      try {
+        db.prepare(`UPDATE public_cbt_orders SET payment_status = 'FAILED', updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(openCbtOrderRow.id);
+      } catch {}
+      if (isPgConnected()) {
+        await queryPg(`UPDATE public_cbt_orders SET payment_status = 'FAILED', updated_at = CURRENT_TIMESTAMP WHERE id = $1`, [openCbtOrderRow.id]);
+      }
+    }
+    db.prepare('UPDATE webhook_events SET status = ?, error_message = ? WHERE id = ?').run('FAILED', `Open CBT payment ${eventType}`, eventId);
+    return res.status(200).json({ status: 'failed', message: `Recorded Open CBT payment failure: ${eventType}` });
+  }
+
+  if (!openCbtOrderRow) {
+    db.prepare('UPDATE webhook_events SET status = ?, error_message = ? WHERE id = ?').run('FAILED', 'Open CBT order not found', eventId);
+    return res.status(404).json({ error: 'ORDER_NOT_FOUND', message: 'Open CBT order not found.' });
+  }
+
+  if (openCbtOrderRow.payment_status === 'PAID') {
+    db.prepare('UPDATE webhook_events SET status = ?, processed_at = CURRENT_TIMESTAMP WHERE id = ?').run('PROCESSED', eventId);
+    return res.status(200).json({ status: 'ignored', message: 'Open CBT order already settled.' });
+  }
+
+  const expectedKobo = Number(openCbtOrderRow.amount_kobo || 0);
+  if (expectedKobo > 0 && amountKobo > 0 && amountKobo < expectedKobo) {
+    db.prepare('UPDATE webhook_events SET status = ?, error_message = ? WHERE id = ?').run('FAILED', 'Underpayment for Open CBT order', eventId);
+    return res.status(400).json({ error: 'AMOUNT_MISMATCH', message: 'Paid amount is less than required Open CBT package price.' });
+  }
+
+  const nowIso = new Date().toISOString();
+  const resolvedRef = providerReference || openCbtOrderRow.provider_reference || null;
+
+  try {
+    if (isPgConnected()) {
+      await queryPg(
+        `UPDATE public_cbt_orders
+         SET payment_status = 'PAID',
+             provider_reference = COALESCE($1, provider_reference),
+             paid_at = $2,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $3`,
+        [resolvedRef, nowIso, openCbtOrderRow.id]
+      );
+    }
+    try {
+      db.prepare(
+        `UPDATE public_cbt_orders
+         SET payment_status = 'PAID',
+             provider_reference = COALESCE(?, provider_reference),
+             paid_at = ?,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?`
+      ).run(resolvedRef, nowIso, openCbtOrderRow.id);
+    } catch {}
+
+    db.prepare('UPDATE webhook_events SET status = ?, processed_at = CURRENT_TIMESTAMP WHERE id = ?').run('PROCESSED', eventId);
+
+    logAudit({
+      actorId: null,
+      actorEmail: `opencbt@${provider.toLowerCase()}.com`,
+      schoolId: null,
+      action: 'OPEN_CBT_ORDER_PAID_WEBHOOK',
+      entity: 'public_cbt_orders',
+      entityId: openCbtOrderRow.id,
+      metadata: {
+        provider,
+        providerReference: resolvedRef,
+        amountKobo: amountKobo || expectedKobo,
+        packageCode: openCbtOrderRow.package_code,
+        passCode: openCbtOrderRow.pass_code,
+      },
+    });
+
+    return res.status(200).json({
+      status: 'success',
+      message: 'Open CBT pass activated.',
+      orderId: openCbtOrderRow.id,
+      passCode: openCbtOrderRow.pass_code,
+    });
+  } catch (err: any) {
+    db.prepare('UPDATE webhook_events SET status = ?, error_message = ? WHERE id = ?').run('FAILED', err.message, eventId);
+    console.error('[Open CBT Webhook Error]', err);
+    return res.status(500).json({ error: 'OPEN_CBT_WEBHOOK_FAILED', message: safeClientError(err) });
+  }
+}
+
+/**
  * Bachs Demo Checkout UI & Simulator
  * Handles GET /api/v1/webhooks/bachs-demo-checkout
  */
@@ -664,17 +831,34 @@ export function handleBachsDemoCheckout(req: Request, res: Response) {
   const refStr = typeof req.query.ref === 'string' ? req.query.ref : '';
   const internalStr = typeof req.query.internal === 'string' ? req.query.internal : '';
   const schoolIdStr = typeof req.query.school === 'string' ? req.query.school : '';
+  const modeStr = typeof req.query.mode === 'string' ? req.query.mode : '';
   const amountKobo = Math.max(0, Number(req.query.amount) || 0);
 
-  const school = schoolIdStr ? (db.prepare('SELECT name, email, slug FROM schools WHERE id = ?').get(schoolIdStr) as any) : null;
-  const amountNaira = toNaira(amountKobo);
+  let isOpenCbt = modeStr === 'open_cbt' || internalStr.startsWith('OCBT-');
+  let openCbtOrder: any = null;
+  if (isOpenCbt || (!schoolIdStr && (refStr || internalStr))) {
+    try {
+      openCbtOrder = db.prepare(
+        `SELECT * FROM public_cbt_orders WHERE provider_reference = ? OR internal_reference = ? LIMIT 1`
+      ).get(refStr || '__none__', internalStr || '__none__') as any;
+      if (openCbtOrder) isOpenCbt = true;
+    } catch {}
+  }
 
-  const safeSchoolName = escapeHtml(school ? school.name : 'Nigerian School Tenant');
-  const safeRefDisplay = escapeHtml(internalStr || refStr || 'PLT-SUBSCRIPTION');
+  const school = !isOpenCbt && schoolIdStr ? (db.prepare('SELECT name, email, slug FROM schools WHERE id = ?').get(schoolIdStr) as any) : null;
+  const amountNaira = toNaira(openCbtOrder ? Number(openCbtOrder.amount_kobo || amountKobo) : amountKobo);
+
+  const safePayerLabel = isOpenCbt ? 'Open CBT Candidate & Package' : 'Subscribing Organization';
+  const safeSchoolName = isOpenCbt
+    ? escapeHtml(openCbtOrder ? `${openCbtOrder.candidate_name} · ${openCbtOrder.package_name}` : 'BursarIQ Open Standard CBT Pass')
+    : escapeHtml(school ? school.name : 'Nigerian School Tenant');
+  const safeRefDisplay = escapeHtml(internalStr || refStr || (isOpenCbt ? 'OCBT-PASS' : 'PLT-SUBSCRIPTION'));
   const safeRefAttr = escapeHtml(refStr);
   const safeInternalAttr = escapeHtml(internalStr);
   const safeSchoolAttr = escapeHtml(schoolIdStr);
-  const safeCancelHref = `/?status=cancelled&ref=${encodeURIComponent(refStr)}`;
+  const safeCancelHref = isOpenCbt
+    ? `/?open_cbt_status=cancelled&open_cbt_ref=${encodeURIComponent(refStr || internalStr)}#open-cbt`
+    : `/?status=cancelled&ref=${encodeURIComponent(refStr)}`;
 
   const html = `<!DOCTYPE html>
 <html lang="en">
@@ -699,7 +883,7 @@ export function handleBachsDemoCheckout(req: Request, res: Response) {
     </div>
 
     <div>
-      <p class="text-xs text-slate-400">Subscribing Organization</p>
+      <p class="text-xs text-slate-400">${safePayerLabel}</p>
       <h2 class="text-xl font-black text-white">${safeSchoolName}</h2>
       <p class="text-xs text-slate-400 mt-1 font-mono">${safeRefDisplay}</p>
     </div>
@@ -791,9 +975,64 @@ export async function handleBachsDemoCheckoutComplete(req: Request, res: Respons
   }
 
   if (!platPayment) {
+    // Check Open Public CBT Order (Independent Candidate Bachs.io Checkout)
+    let openCbtOrder: any = null;
+    try {
+      openCbtOrder = db.prepare(`
+        SELECT * FROM public_cbt_orders
+        WHERE (provider_reference = ? OR internal_reference = ?) AND payment_status = 'PENDING'
+        LIMIT 1
+      `).get(ref || '__none__', internal || '__none__') as any;
+    } catch {}
+    if (!openCbtOrder && isPgConnected()) {
+      const pgOrder = await queryPg(`
+        SELECT * FROM public_cbt_orders
+        WHERE (provider_reference = $1 OR internal_reference = $2) AND payment_status = 'PENDING'
+        LIMIT 1
+      `, [ref || '__none__', internal || '__none__']);
+      if (pgOrder && pgOrder.rows.length > 0) openCbtOrder = pgOrder.rows[0];
+    }
+
+    if (openCbtOrder) {
+      const nowIso = new Date().toISOString();
+      const resolvedRef = ref || openCbtOrder.provider_reference || internal || 'bch_ocbt_sim';
+      try {
+        db.prepare(`
+          UPDATE public_cbt_orders
+          SET payment_status = 'PAID',
+              provider_reference = COALESCE(?, provider_reference),
+              paid_at = ?,
+              updated_at = CURRENT_TIMESTAMP
+          WHERE id = ?
+        `).run(resolvedRef, nowIso, openCbtOrder.id);
+      } catch {}
+      if (isPgConnected()) {
+        await queryPg(`
+          UPDATE public_cbt_orders
+          SET payment_status = 'PAID',
+              provider_reference = COALESCE($1, provider_reference),
+              paid_at = $2,
+              updated_at = CURRENT_TIMESTAMP
+          WHERE id = $3
+        `, [resolvedRef, nowIso, openCbtOrder.id]);
+      }
+
+      logAudit({
+        actorId: null,
+        actorEmail: 'bachs_demo_checkout@system.local',
+        schoolId: null,
+        action: 'OPEN_CBT_ORDER_PAID_SANDBOX',
+        entity: 'public_cbt_orders',
+        entityId: openCbtOrder.id,
+        metadata: { simulated: true, provider: 'BACHS', packageCode: openCbtOrder.package_code },
+      });
+
+      return res.redirect(`/?open_cbt_status=success&open_cbt_ref=${encodeURIComponent(resolvedRef)}#open-cbt`);
+    }
+
     return res.status(404).json({
       error: 'PENDING_CHECKOUT_NOT_FOUND',
-      message: 'No matching pending platform checkout session found for this reference.',
+      message: 'No matching pending checkout session found for this reference.',
     });
   }
 

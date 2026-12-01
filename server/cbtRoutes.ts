@@ -19,6 +19,21 @@ import {
 } from './accessControl.ts';
 import { logAudit } from './audit.ts';
 import { sanitizeCsvCell, wrapRouterAsync } from './securityUtils.ts';
+import {
+  CURRICULUM_STANDARDS,
+  EDUCATION_STAGES,
+  computeCbtReward,
+  computeInternationalBand,
+  computeTopicBreakdown,
+  generateCertificateCode,
+  getCurriculumStandard,
+  getEducationStage,
+  inferEducationStageFromClassName,
+  type CurriculumStandardId,
+  type DifficultyLevelId,
+  type EducationStageId,
+} from './cbtCurriculumEngine.ts';
+import { generateStandardCbtQuestions } from './cbtAiGenerator.ts';
 
 export const cbtRouter = wrapRouterAsync(Router());
 
@@ -226,6 +241,8 @@ function gradeAndFinalizeStats(exam: any, questions: any[], answersMap: Record<s
       selected_answer: selected || null,
       correct_answer: q.correct_answer,
       explanation: q.explanation || null,
+      topic_tag: q.topic_tag || null,
+      cognitive_level: q.cognitive_level || null,
       marks,
       earned_marks: isCorrect ? marks : 0,
       is_correct: isCorrect,
@@ -237,8 +254,17 @@ function gradeAndFinalizeStats(exam: any, questions: any[], answersMap: Record<s
   maxScore = Math.round(maxScore * 100) / 100;
   const percentage = maxScore > 0 ? Math.round((scoreObtained / maxScore) * 10000) / 100 : 0;
   const grade = computeWaecGrade(percentage);
+  const internationalBand = computeInternationalBand(percentage);
   const passMark = Number(exam.pass_mark_percent ?? 50);
   const passed = percentage >= passMark ? 1 : 0;
+  const topicBreakdown = computeTopicBreakdown(reviewItems);
+  const reward = computeCbtReward({
+    percentage,
+    passed: passed === 1,
+    totalQuestions,
+    unansweredCount,
+    passMarkPercent: passMark,
+  });
 
   return {
     totalQuestions,
@@ -250,9 +276,139 @@ function gradeAndFinalizeStats(exam: any, questions: any[], answersMap: Record<s
     maxScore,
     percentage,
     grade,
+    internationalBand,
     passed,
+    reward,
+    topicBreakdown,
     reviewItems,
   };
+}
+
+/**
+ * Reusable single-attempt sync into student_scores (School Report Card / Academic Results).
+ * Automatically called on submission when exam.auto_sync_to_results = 1 and linked_examination_id is configured.
+ */
+async function syncSingleAttemptToReportCard(params: {
+  schoolId: string;
+  exam: any;
+  attempt: any;
+  percentage: number;
+  actorUserId?: string | null;
+}): Promise<{ synced: boolean; scaledScore?: number; target?: 'CA' | 'EXAM'; targetMax?: number; reason?: string }> {
+  const { schoolId, exam, attempt, percentage, actorUserId = null } = params;
+  const effectiveExamId = exam.linked_examination_id ? String(exam.linked_examination_id).trim() : '';
+  const rawTarget = String(exam.sync_score_target || 'NONE').toUpperCase();
+  if (!effectiveExamId || rawTarget === 'NONE') {
+    return { synced: false, reason: 'No linked report card examination configured.' };
+  }
+  const target: 'CA' | 'EXAM' = rawTarget === 'CA' ? 'CA' : 'EXAM';
+
+  const targetExam = await dbGet(
+    `SELECT * FROM examinations WHERE id = $1 AND school_id = $2 AND (is_deleted = 0 OR is_deleted IS NULL)`,
+    `SELECT * FROM examinations WHERE id = ? AND school_id = ? AND (is_deleted = 0 OR is_deleted IS NULL)`,
+    [effectiveExamId, schoolId]
+  );
+  if (!targetExam) {
+    return { synced: false, reason: 'Target examination not found.' };
+  }
+
+  let effectiveSubjectId = exam.subject_id ? String(exam.subject_id).trim() : '';
+  if (!effectiveSubjectId && exam.subject_name) {
+    const matchedSubject = await dbGet(
+      `SELECT id FROM subjects WHERE school_id = $1 AND LOWER(name) = LOWER($2) AND (is_deleted = 0 OR is_deleted IS NULL) LIMIT 1`,
+      `SELECT id FROM subjects WHERE school_id = ? AND LOWER(name) = LOWER(?) AND (is_deleted = 0 OR is_deleted IS NULL) LIMIT 1`,
+      [schoolId, exam.subject_name]
+    );
+    if (matchedSubject?.id) effectiveSubjectId = String(matchedSubject.id);
+  }
+  if (!effectiveSubjectId) {
+    return { synced: false, reason: 'Subject is not mapped to school Subject Catalog.' };
+  }
+
+  const academicSettings = await getSchoolAcademicSettings(schoolId);
+  const caMax = Number(academicSettings.ca_max_score || 40);
+  const examMax = Number(academicSettings.exam_max_score || 60);
+  const targetMax = target === 'CA' ? caMax : examMax;
+
+  const pct = Math.max(0, Math.min(100, Number(percentage || 0)));
+  const scaledScore = Math.round((pct / 100) * targetMax * 100) / 100;
+
+  const existingScore = await dbGet(
+    `SELECT * FROM student_scores
+     WHERE school_id = $1 AND examination_id = $2 AND student_id = $3 AND subject_id = $4 LIMIT 1`,
+    `SELECT * FROM student_scores
+     WHERE school_id = ? AND examination_id = ? AND student_id = ? AND subject_id = ? LIMIT 1`,
+    [schoolId, targetExam.id, attempt.student_id, effectiveSubjectId]
+  );
+
+  const nextCa =
+    target === 'CA'
+      ? scaledScore
+      : existingScore?.ca_score !== null && existingScore?.ca_score !== undefined
+        ? Number(existingScore.ca_score)
+        : 0;
+  const nextExam =
+    target === 'EXAM'
+      ? scaledScore
+      : existingScore?.exam_score !== null && existingScore?.exam_score !== undefined
+        ? Number(existingScore.exam_score)
+        : 0;
+  const nextTotal = Math.round((nextCa + nextExam) * 100) / 100;
+  const gradeBand = computeGrade(nextTotal, caMax + examMax, academicSettings.grading_scale);
+
+  if (existingScore) {
+    await execWrite(
+      `UPDATE student_scores
+       SET ca_score = $1, exam_score = $2, total_score = $3, grade = $4, grade_remark = $5,
+           updated_by = $6, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $7 AND school_id = $8`,
+      `UPDATE student_scores
+       SET ca_score = ?, exam_score = ?, total_score = ?, grade = ?, grade_remark = ?,
+           updated_by = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ? AND school_id = ?`,
+      [nextCa, nextExam, nextTotal, gradeBand.grade, gradeBand.remark, actorUserId, existingScore.id, schoolId]
+    );
+  } else {
+    const scoreId = newId('scr');
+    await execWrite(
+      `INSERT INTO student_scores (
+        id, school_id, examination_id, student_id, class_id, subject_id,
+        academic_session_id, term_id, ca_score, exam_score, total_score,
+        grade, grade_remark, status, entered_by, updated_by
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'APPROVED', $14, $15)`,
+      `INSERT INTO student_scores (
+        id, school_id, examination_id, student_id, class_id, subject_id,
+        academic_session_id, term_id, ca_score, exam_score, total_score,
+        grade, grade_remark, status, entered_by, updated_by
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'APPROVED', ?, ?)`,
+      [
+        scoreId,
+        schoolId,
+        targetExam.id,
+        attempt.student_id,
+        attempt.class_id || targetExam.class_id || null,
+        effectiveSubjectId,
+        targetExam.academic_session_id || null,
+        targetExam.term_id || null,
+        nextCa,
+        nextExam,
+        nextTotal,
+        gradeBand.grade,
+        gradeBand.remark,
+        actorUserId,
+        actorUserId,
+      ]
+    );
+  }
+
+  const syncedAt = new Date().toISOString();
+  await execWrite(
+    `UPDATE cbt_attempts SET synced_to_report_card = 1, synced_at = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND school_id = $3`,
+    `UPDATE cbt_attempts SET synced_to_report_card = 1, synced_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND school_id = ?`,
+    [syncedAt, attempt.id, schoolId]
+  );
+
+  return { synced: true, scaledScore, target, targetMax };
 }
 
 async function finalizeAttemptInDb(
@@ -278,6 +434,12 @@ async function finalizeAttemptInDb(
   const maxDurationSec = Number(exam.duration_minutes || 30) * 60;
   const elapsedSec = Math.max(1, Math.min(maxDurationSec, Math.floor((nowMs - startedMs) / 1000)));
   const submittedAt = new Date().toISOString();
+  const rewardsEnabled = Number(exam.rewards_enabled ?? 1) === 1;
+  const certificateCode = attempt.certificate_code || generateCertificateCode('SCH');
+  const xpEarned = rewardsEnabled ? stats.reward.xpEarned : 0;
+  const rewardTier = rewardsEnabled ? stats.reward.rewardTier : null;
+  const rewardBadgeLabel = rewardsEnabled ? stats.reward.badgeLabel : null;
+  const rewardStars = rewardsEnabled ? stats.reward.stars : 0;
 
   await execWrite(
     `UPDATE cbt_attempts
@@ -295,8 +457,14 @@ async function finalizeAttemptInDb(
          percentage = $12,
          grade = $13,
          passed = $14,
+         xp_earned = $15,
+         reward_tier = $16,
+         reward_badge_label = $17,
+         reward_stars = $18,
+         certificate_code = $19,
+         topic_breakdown_json = $20,
          updated_at = CURRENT_TIMESTAMP
-     WHERE id = $15 AND school_id = $16`,
+     WHERE id = $21 AND school_id = $22`,
     `UPDATE cbt_attempts
      SET status = ?,
          submitted_at = ?,
@@ -312,6 +480,12 @@ async function finalizeAttemptInDb(
          percentage = ?,
          grade = ?,
          passed = ?,
+         xp_earned = ?,
+         reward_tier = ?,
+         reward_badge_label = ?,
+         reward_stars = ?,
+         certificate_code = ?,
+         topic_breakdown_json = ?,
          updated_at = CURRENT_TIMESTAMP
      WHERE id = ? AND school_id = ?`,
     [
@@ -329,10 +503,80 @@ async function finalizeAttemptInDb(
       stats.percentage,
       stats.grade,
       stats.passed,
+      xpEarned,
+      rewardTier,
+      rewardBadgeLabel,
+      rewardStars,
+      certificateCode,
+      JSON.stringify(stats.topicBreakdown),
       attempt.id,
       schoolId,
     ]
   );
+
+  // Record student reward in cbt_student_rewards ledger (idempotent per attempt)
+  if (rewardsEnabled && xpEarned > 0) {
+    try {
+      const existingReward = await dbGet(
+        `SELECT id FROM cbt_student_rewards WHERE school_id = $1 AND cbt_attempt_id = $2 LIMIT 1`,
+        `SELECT id FROM cbt_student_rewards WHERE school_id = ? AND cbt_attempt_id = ? LIMIT 1`,
+        [schoolId, attempt.id]
+      );
+      if (!existingReward) {
+        const rewardId = newId('cbtr');
+        await execWrite(
+          `INSERT INTO cbt_student_rewards (
+            id, school_id, student_id, student_name, class_id, class_name,
+            cbt_exam_id, cbt_attempt_id, source_type, reward_tier, badge_title,
+            xp_points, stars, percentage_achieved, subject_name, certificate_code,
+            awarded_by_user_id, awarded_by_name, remarks
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'CBT_AUTO', $9, $10, $11, $12, $13, $14, $15, NULL, 'BursarIQ CBT Engine', $16)`,
+          `INSERT INTO cbt_student_rewards (
+            id, school_id, student_id, student_name, class_id, class_name,
+            cbt_exam_id, cbt_attempt_id, source_type, reward_tier, badge_title,
+            xp_points, stars, percentage_achieved, subject_name, certificate_code,
+            awarded_by_user_id, awarded_by_name, remarks
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'CBT_AUTO', ?, ?, ?, ?, ?, ?, ?, NULL, 'BursarIQ CBT Engine', ?)`,
+          [
+            rewardId,
+            schoolId,
+            attempt.student_id,
+            attempt.student_name || 'Student',
+            attempt.class_id || exam.class_id || null,
+            attempt.class_name || exam.class_name || null,
+            exam.id,
+            attempt.id,
+            stats.reward.rewardTier,
+            stats.reward.badgeLabel,
+            xpEarned,
+            rewardStars,
+            stats.percentage,
+            exam.subject_name || null,
+            certificateCode,
+            `${exam.subject_name}: ${stats.percentage}% (${stats.grade})`,
+          ]
+        );
+      }
+    } catch (rewardErr: any) {
+      console.warn('[CBT Reward Ledger Warning]', rewardErr?.message);
+    }
+  }
+
+  // Automatically reflect score into official school results (student_scores) if auto_sync_to_results is enabled
+  let autoSyncResult: { synced: boolean; scaledScore?: number; target?: 'CA' | 'EXAM'; targetMax?: number; reason?: string } = { synced: false };
+  if (Number(exam.auto_sync_to_results || 0) === 1 && exam.linked_examination_id) {
+    try {
+      autoSyncResult = await syncSingleAttemptToReportCard({
+        schoolId,
+        exam,
+        attempt,
+        percentage: stats.percentage,
+        actorUserId: null,
+      });
+    } catch (syncErr: any) {
+      console.warn('[CBT Auto-Sync Non-Fatal Warning]', syncErr?.message);
+    }
+  }
 
   const updated = await dbGet(
     `SELECT * FROM cbt_attempts WHERE id = $1 AND school_id = $2`,
@@ -340,7 +584,7 @@ async function finalizeAttemptInDb(
     [attempt.id, schoolId]
   );
 
-  return { updated, stats };
+  return { updated, stats, autoSyncResult };
 }
 
 function parseCsvLine(line: string): string[] {
@@ -668,6 +912,16 @@ cbtRouter.post(
 
     const id = newId('cbt');
     const createdByName = (req.user?.full_name || '').trim() || 'School Staff';
+    const inferredStage = inferEducationStageFromClassName(className);
+    const curriculumStandard = b.curriculum_standard ? getCurriculumStandard(b.curriculum_standard).id : 'NERDC_NATIONAL';
+    const educationStage = b.education_stage ? getEducationStage(b.education_stage).id : inferredStage.stage;
+    const targetAgeRange = b.target_age_range ? String(b.target_age_range).trim() : getEducationStage(educationStage).ageRange;
+    const difficultyLevel = ['FOUNDATIONAL', 'STANDARD', 'HONORS'].includes(String(b.difficulty_level || '').toUpperCase())
+      ? String(b.difficulty_level).toUpperCase()
+      : 'STANDARD';
+    const topicFocus = b.topic_focus ? String(b.topic_focus).trim() : null;
+    const autoSyncToResults = b.auto_sync_to_results === true || b.auto_sync_to_results === 1 ? 1 : 0;
+    const rewardsEnabled = b.rewards_enabled === false || b.rewards_enabled === 0 ? 0 : 1;
 
     await execWrite(
       `INSERT INTO cbt_exams (
@@ -677,7 +931,9 @@ cbtRouter.post(
         linked_examination_id, sync_score_target, exam_mode,
         duration_minutes, total_marks, pass_mark_percent, max_attempts,
         shuffle_questions, shuffle_options, show_result_immediately, show_correct_answers,
-        access_code, starts_at, ends_at, status, created_by, created_by_name
+        access_code, starts_at, ends_at, status, created_by, created_by_name,
+        curriculum_standard, education_stage, target_age_range, difficulty_level,
+        topic_focus, is_ai_generated, auto_sync_to_results, rewards_enabled
       ) VALUES (
         $1, $2, $3, $4, $5,
         $6, $7, $8, $9,
@@ -685,7 +941,9 @@ cbtRouter.post(
         $14, $15, $16,
         $17, 0, $18, $19,
         $20, $21, $22, $23,
-        $24, $25, $26, $27, $28, $29
+        $24, $25, $26, $27, $28, $29,
+        $30, $31, $32, $33,
+        $34, 0, $35, $36
       )`,
       `INSERT INTO cbt_exams (
         id, school_id, title, description, instructions,
@@ -694,7 +952,9 @@ cbtRouter.post(
         linked_examination_id, sync_score_target, exam_mode,
         duration_minutes, total_marks, pass_mark_percent, max_attempts,
         shuffle_questions, shuffle_options, show_result_immediately, show_correct_answers,
-        access_code, starts_at, ends_at, status, created_by, created_by_name
+        access_code, starts_at, ends_at, status, created_by, created_by_name,
+        curriculum_standard, education_stage, target_age_range, difficulty_level,
+        topic_focus, is_ai_generated, auto_sync_to_results, rewards_enabled
       ) VALUES (
         ?, ?, ?, ?, ?,
         ?, ?, ?, ?,
@@ -702,7 +962,9 @@ cbtRouter.post(
         ?, ?, ?,
         ?, 0, ?, ?,
         ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, 0, ?, ?
       )`,
       [
         id,
@@ -734,6 +996,13 @@ cbtRouter.post(
         status,
         req.user?.id || null,
         createdByName,
+        curriculumStandard,
+        educationStage,
+        targetAgeRange,
+        difficultyLevel,
+        topicFocus,
+        autoSyncToResults,
+        rewardsEnabled,
       ]
     );
 
@@ -899,8 +1168,15 @@ cbtRouter.put(
            starts_at = $23,
            ends_at = $24,
            status = $25,
+           curriculum_standard = $26,
+           education_stage = $27,
+           target_age_range = $28,
+           difficulty_level = $29,
+           topic_focus = $30,
+           auto_sync_to_results = $31,
+           rewards_enabled = $32,
            updated_at = CURRENT_TIMESTAMP
-       WHERE id = $26 AND school_id = $27`,
+       WHERE id = $33 AND school_id = $34`,
       `UPDATE cbt_exams
        SET title = ?,
            description = ?,
@@ -927,6 +1203,13 @@ cbtRouter.put(
            starts_at = ?,
            ends_at = ?,
            status = ?,
+           curriculum_standard = ?,
+           education_stage = ?,
+           target_age_range = ?,
+           difficulty_level = ?,
+           topic_focus = ?,
+           auto_sync_to_results = ?,
+           rewards_enabled = ?,
            updated_at = CURRENT_TIMESTAMP
        WHERE id = ? AND school_id = ?`,
       [
@@ -955,6 +1238,13 @@ cbtRouter.put(
         b.starts_at !== undefined ? b.starts_at || null : existing.starts_at,
         b.ends_at !== undefined ? b.ends_at || null : existing.ends_at,
         nextStatus,
+        b.curriculum_standard !== undefined ? getCurriculumStandard(b.curriculum_standard).id : existing.curriculum_standard || 'NERDC_NATIONAL',
+        b.education_stage !== undefined ? getEducationStage(b.education_stage).id : existing.education_stage || null,
+        b.target_age_range !== undefined ? (b.target_age_range ? String(b.target_age_range).trim() : null) : existing.target_age_range || null,
+        b.difficulty_level !== undefined ? String(b.difficulty_level).toUpperCase() : existing.difficulty_level || 'STANDARD',
+        b.topic_focus !== undefined ? (b.topic_focus ? String(b.topic_focus).trim() : null) : existing.topic_focus || null,
+        b.auto_sync_to_results !== undefined ? (b.auto_sync_to_results ? 1 : 0) : Number(existing.auto_sync_to_results || 0),
+        b.rewards_enabled !== undefined ? (b.rewards_enabled ? 1 : 0) : Number(existing.rewards_enabled ?? 1),
         examId,
         schoolId,
       ]
@@ -1085,15 +1375,20 @@ cbtRouter.post(
     const optE = qType === 'MCQ' && b.option_e ? String(b.option_e).trim() : null;
     const normCorrect = qType === 'SHORT_ANSWER' ? correctAnswer : correctAnswer.toUpperCase();
 
+    const topicTag = b.topic_tag ? String(b.topic_tag).trim().slice(0, 120) : null;
+    const cognitiveLevel = b.cognitive_level ? String(b.cognitive_level).trim().toUpperCase().slice(0, 32) : 'APPLICATION';
+
     await execWrite(
       `INSERT INTO cbt_questions (
         id, school_id, cbt_exam_id, question_order, question_type, question_text, question_image_url,
-        option_a, option_b, option_c, option_d, option_e, correct_answer, explanation, marks
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+        option_a, option_b, option_c, option_d, option_e, correct_answer, explanation,
+        topic_tag, cognitive_level, marks
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
       `INSERT INTO cbt_questions (
         id, school_id, cbt_exam_id, question_order, question_type, question_text, question_image_url,
-        option_a, option_b, option_c, option_d, option_e, correct_answer, explanation, marks
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        option_a, option_b, option_c, option_d, option_e, correct_answer, explanation,
+        topic_tag, cognitive_level, marks
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         schoolId,
@@ -1109,6 +1404,8 @@ cbtRouter.post(
         optE,
         normCorrect,
         b.explanation ? String(b.explanation).trim() : null,
+        topicTag,
+        cognitiveLevel,
         marks,
       ]
     );
@@ -1501,6 +1798,11 @@ cbtRouter.get(
         tab_switch_count: Number(a.tab_switch_count || 0),
         synced_to_report_card: Number(a.synced_to_report_card || 0) === 1,
         synced_at: a.synced_at || null,
+        xp_earned: Number(a.xp_earned || 0),
+        reward_tier: a.reward_tier || null,
+        reward_badge_label: a.reward_badge_label || null,
+        reward_stars: Number(a.reward_stars || 0),
+        certificate_code: a.certificate_code || null,
       })),
       questionAnalytics,
     });
@@ -1898,6 +2200,13 @@ cbtRouter.get(
         window_closed: windowClosed,
         can_start: canStart,
         active_attempt_id: activeAttempt?.id || null,
+        curriculum_standard: e.curriculum_standard || 'NERDC_NATIONAL',
+        education_stage: e.education_stage || null,
+        target_age_range: e.target_age_range || null,
+        difficulty_level: e.difficulty_level || 'STANDARD',
+        is_ai_generated: Number(e.is_ai_generated || 0) === 1,
+        auto_sync_to_results: Number(e.auto_sync_to_results || 0) === 1,
+        rewards_enabled: Number(e.rewards_enabled ?? 1) === 1,
         latest_submitted_attempt: bestAttempt
           ? {
               id: bestAttempt.id,
@@ -1908,6 +2217,11 @@ cbtRouter.get(
               percentage: Number(e.show_result_immediately ?? 1) === 1 ? Number(bestAttempt.percentage || 0) : null,
               grade: Number(e.show_result_immediately ?? 1) === 1 ? bestAttempt.grade : null,
               passed: Number(e.show_result_immediately ?? 1) === 1 ? Number(bestAttempt.passed) === 1 : null,
+              xp_earned: Number(e.show_result_immediately ?? 1) === 1 ? Number(bestAttempt.xp_earned || 0) : null,
+              reward_badge_label: Number(e.show_result_immediately ?? 1) === 1 ? bestAttempt.reward_badge_label || null : null,
+              reward_stars: Number(e.show_result_immediately ?? 1) === 1 ? Number(bestAttempt.reward_stars || 0) : null,
+              certificate_code: Number(e.show_result_immediately ?? 1) === 1 ? bestAttempt.certificate_code || null : null,
+              synced_to_report_card: Number(bestAttempt.synced_to_report_card || 0) === 1,
             }
           : null,
       };
@@ -1917,12 +2231,14 @@ cbtRouter.get(
     const examTitleMap = new Map<string, any>();
     for (const e of publishedExams) examTitleMap.set(e.id, e);
     const allCompleted = await dbAll(
-      `SELECT a.*, e.title as exam_title, e.subject_name, e.show_result_immediately, e.show_correct_answers
+      `SELECT a.*, e.title as exam_title, e.subject_name, e.show_result_immediately, e.show_correct_answers,
+              e.curriculum_standard, e.auto_sync_to_results
        FROM cbt_attempts a
        JOIN cbt_exams e ON a.cbt_exam_id = e.id
        WHERE a.school_id = $1 AND a.student_id = $2 AND a.status IN ('SUBMITTED', 'AUTO_SUBMITTED')
        ORDER BY a.submitted_at DESC, a.created_at DESC`,
-      `SELECT a.*, e.title as exam_title, e.subject_name, e.show_result_immediately, e.show_correct_answers
+      `SELECT a.*, e.title as exam_title, e.subject_name, e.show_result_immediately, e.show_correct_answers,
+              e.curriculum_standard, e.auto_sync_to_results
        FROM cbt_attempts a
        JOIN cbt_exams e ON a.cbt_exam_id = e.id
        WHERE a.school_id = ? AND a.student_id = ? AND a.status IN ('SUBMITTED', 'AUTO_SUBMITTED')
@@ -1937,6 +2253,7 @@ cbtRouter.get(
         cbt_exam_id: a.cbt_exam_id,
         exam_title: a.exam_title,
         subject_name: a.subject_name,
+        curriculum_standard: a.curriculum_standard || 'NERDC_NATIONAL',
         status: a.status,
         submitted_at: a.submitted_at,
         time_spent_seconds: Number(a.time_spent_seconds || 0),
@@ -1946,7 +2263,14 @@ cbtRouter.get(
         max_score: canSeeScore ? Number(a.max_score || 0) : null,
         percentage: canSeeScore ? Number(a.percentage || 0) : null,
         grade: canSeeScore ? a.grade : null,
+        international_band: canSeeScore ? computeInternationalBand(Number(a.percentage || 0)) : null,
         passed: canSeeScore ? Number(a.passed) === 1 : null,
+        xp_earned: canSeeScore ? Number(a.xp_earned || 0) : null,
+        reward_tier: canSeeScore ? a.reward_tier || null : null,
+        reward_badge_label: canSeeScore ? a.reward_badge_label || null : null,
+        reward_stars: canSeeScore ? Number(a.reward_stars || 0) : null,
+        certificate_code: canSeeScore ? a.certificate_code || null : null,
+        synced_to_report_card: Number(a.synced_to_report_card || 0) === 1,
         can_review: canSeeScore && Number(a.show_correct_answers ?? 1) === 1,
         result_withheld: !canSeeScore,
       };
@@ -2325,7 +2649,7 @@ cbtRouter.post(
     }
 
     const isAuto = req.body?.auto_submitted === true;
-    const { updated, stats } =
+    const finalResult =
       attempt.status === 'IN_PROGRESS'
         ? await finalizeAttemptInDb(schoolId, exam, attempt, answersMap, isAuto ? 'AUTO_SUBMITTED' : 'SUBMITTED')
         : {
@@ -2339,8 +2663,10 @@ cbtRouter.post(
               ),
               answersMap
             ),
+            autoSyncResult: { synced: Number(attempt.synced_to_report_card || 0) === 1 },
           };
 
+    const { updated, stats, autoSyncResult } = finalResult;
     const showResult = Number(exam.show_result_immediately ?? 1) === 1;
     const showAnswers = showResult && Number(exam.show_correct_answers ?? 1) === 1;
 
@@ -2352,6 +2678,10 @@ cbtRouter.post(
         cbt_exam_id: exam.id,
         exam_title: exam.title,
         subject_name: exam.subject_name,
+        class_name: exam.class_name || student.resolved_class_name || 'All Classes',
+        curriculum_standard: exam.curriculum_standard || 'NERDC_NATIONAL',
+        student_name: updated.student_name || student.full_name,
+        admission_number: updated.admission_number || student.admission_number || null,
         status: updated.status,
         submitted_at: updated.submitted_at,
         time_spent_seconds: Number(updated.time_spent_seconds || 0),
@@ -2364,7 +2694,16 @@ cbtRouter.post(
         max_score: showResult ? Number(updated.max_score || 0) : null,
         percentage: showResult ? Number(updated.percentage || 0) : null,
         grade: showResult ? updated.grade : null,
+        international_band: showResult ? stats.internationalBand : null,
         passed: showResult ? Number(updated.passed) === 1 : null,
+        xp_earned: showResult ? Number(updated.xp_earned || 0) : null,
+        reward_tier: showResult ? updated.reward_tier || null : null,
+        reward_badge_label: showResult ? updated.reward_badge_label || null : null,
+        reward_stars: showResult ? Number(updated.reward_stars || 0) : null,
+        reward_encouragement: showResult ? stats.reward.encouragement : null,
+        certificate_code: showResult ? updated.certificate_code || null : null,
+        topic_breakdown: showResult ? stats.topicBreakdown : null,
+        synced_to_report_card: Number(updated.synced_to_report_card || 0) === 1 || Boolean(autoSyncResult?.synced),
       },
       review: showAnswers ? stats.reviewItems : null,
     });
@@ -2457,8 +2796,18 @@ cbtRouter.get(
         max_score: Number(attempt.max_score || 0),
         percentage: Number(attempt.percentage || 0),
         grade: attempt.grade,
+        international_band: stats.internationalBand,
         passed: Number(attempt.passed) === 1,
         tab_switch_count: Number(attempt.tab_switch_count || 0),
+        xp_earned: Number(attempt.xp_earned || 0),
+        reward_tier: attempt.reward_tier || stats.reward.rewardTier,
+        reward_badge_label: attempt.reward_badge_label || stats.reward.badgeLabel,
+        reward_stars: Number(attempt.reward_stars || stats.reward.stars || 0),
+        reward_encouragement: stats.reward.encouragement,
+        certificate_code: attempt.certificate_code || null,
+        topic_breakdown: safeParseJson(attempt.topic_breakdown_json, stats.topicBreakdown),
+        synced_to_report_card: Number(attempt.synced_to_report_card || 0) === 1,
+        curriculum_standard: exam.curriculum_standard || 'NERDC_NATIONAL',
       },
       review: canSeeAnswers ? stats.reviewItems : null,
     });
@@ -2550,8 +2899,922 @@ cbtRouter.get(
         percentage: Number(r.percentage || 0),
         grade: r.grade,
         passed: Number(r.passed) === 1,
+        xp_earned: Number(r.xp_earned || 0),
+        reward_badge_label: r.reward_badge_label || null,
+        reward_stars: Number(r.reward_stars || 0),
+        certificate_code: r.certificate_code || null,
+        synced_to_report_card: Number(r.synced_to_report_card || 0) === 1,
         can_review: Number(r.show_correct_answers ?? 1) === 1,
       })),
+    });
+  }
+);
+
+// ==============================================================================
+// 6. AUTOMATED CURRICULUM-STANDARD AI CBT GENERATION (LOWER PRIMARY -> SSS 3)
+// ==============================================================================
+
+// GET /api/v1/cbt/curriculum-catalog
+cbtRouter.get(
+  '/curriculum-catalog',
+  requireAuth,
+  requireTenant,
+  requireRole(['STUDENT', 'PARENT', ...CBT_AUTHOR_ROLES]),
+  async (req: AuthenticatedRequest, res) => {
+    const schoolId = req.targetSchoolId!;
+    const classes = await dbAll(
+      `SELECT id, name FROM classes WHERE school_id = $1 AND (is_deleted = 0 OR is_deleted IS NULL) ORDER BY name ASC`,
+      `SELECT id, name FROM classes WHERE school_id = ? AND (is_deleted = 0 OR is_deleted IS NULL) ORDER BY name ASC`,
+      [schoolId]
+    );
+    return res.json({
+      success: true,
+      standards: CURRICULUM_STANDARDS,
+      stages: EDUCATION_STAGES,
+      classStageHints: classes.map((c: any) => ({
+        class_id: c.id,
+        class_name: c.name,
+        ...inferEducationStageFromClassName(c.name),
+      })),
+    });
+  }
+);
+
+// Helper to batch-insert AI-generated questions into cbt_questions
+async function insertGeneratedQuestionsForExam(params: {
+  schoolId: string;
+  examId: string;
+  curriculumStandard: string;
+  questions: Array<{
+    question_type: string;
+    question_text: string;
+    option_a: string;
+    option_b: string;
+    option_c: string;
+    option_d: string;
+    correct_answer: string;
+    explanation: string;
+    topic_tag: string;
+    cognitive_level: string;
+    marks: number;
+  }>;
+  replaceExisting?: boolean;
+}) {
+  const { schoolId, examId, curriculumStandard, questions, replaceExisting = false } = params;
+
+  if (replaceExisting) {
+    await execWrite(
+      `UPDATE cbt_questions SET is_deleted = 1, updated_at = CURRENT_TIMESTAMP WHERE school_id = $1 AND cbt_exam_id = $2`,
+      `UPDATE cbt_questions SET is_deleted = 1, updated_at = CURRENT_TIMESTAMP WHERE school_id = ? AND cbt_exam_id = ?`,
+      [schoolId, examId]
+    );
+  }
+
+  const maxOrderRow = await dbGet(
+    `SELECT COALESCE(MAX(question_order), 0) as max_ord FROM cbt_questions WHERE school_id = $1 AND cbt_exam_id = $2 AND (is_deleted = 0 OR is_deleted IS NULL)`,
+    `SELECT COALESCE(MAX(question_order), 0) as max_ord FROM cbt_questions WHERE school_id = ? AND cbt_exam_id = ? AND (is_deleted = 0 OR is_deleted IS NULL)`,
+    [schoolId, examId]
+  );
+  let nextOrder = Number(maxOrderRow?.max_ord || 0);
+
+  const prepared = questions.map((q) => {
+    nextOrder += 1;
+    return {
+      id: newId('cbtq'),
+      order: nextOrder,
+      ...q,
+    };
+  });
+
+  if (prepared.length > 0) {
+    const pool = getPgPool();
+    if (pool) {
+      const CHUNK = 40;
+      for (let i = 0; i < prepared.length; i += CHUNK) {
+        const slice = prepared.slice(i, i + CHUNK);
+        const valuesSql: string[] = [];
+        const pgParams: any[] = [];
+        slice.forEach((q, idx) => {
+          const base = idx * 17;
+          valuesSql.push(
+            `($${base + 1},$${base + 2},$${base + 3},$${base + 4},$${base + 5},$${base + 6},NULL,$${base + 7},$${base + 8},$${base + 9},$${base + 10},NULL,$${base + 11},$${base + 12},$${base + 13},$${base + 14},$${base + 15},$${base + 16},$${base + 17})`
+          );
+          pgParams.push(
+            q.id,
+            schoolId,
+            examId,
+            q.order,
+            q.question_type || 'MCQ',
+            q.question_text,
+            q.option_a,
+            q.option_b,
+            q.option_c,
+            q.option_d,
+            q.correct_answer,
+            q.explanation,
+            q.marks,
+            q.topic_tag,
+            q.cognitive_level,
+            curriculumStandard,
+            1
+          );
+        });
+        await queryPg(
+          `INSERT INTO cbt_questions (
+            id, school_id, cbt_exam_id, question_order, question_type, question_text, question_image_url,
+            option_a, option_b, option_c, option_d, option_e, correct_answer, explanation, marks,
+            topic_tag, cognitive_level, curriculum_standard, is_ai_generated
+          ) VALUES ${valuesSql.join(',')}`,
+          pgParams
+        );
+      }
+    }
+
+    try {
+      const stmt = cacheDb.prepare(
+        `INSERT INTO cbt_questions (
+          id, school_id, cbt_exam_id, question_order, question_type, question_text, question_image_url,
+          option_a, option_b, option_c, option_d, option_e, correct_answer, explanation, marks,
+          topic_tag, cognitive_level, curriculum_standard, is_ai_generated
+        ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 1)`
+      );
+      cacheDb.exec('BEGIN TRANSACTION;');
+      try {
+        for (const q of prepared) {
+          stmt.run(
+            q.id,
+            schoolId,
+            examId,
+            q.order,
+            q.question_type || 'MCQ',
+            q.question_text,
+            q.option_a,
+            q.option_b,
+            q.option_c,
+            q.option_d,
+            q.correct_answer,
+            q.explanation,
+            q.marks,
+            q.topic_tag,
+            q.cognitive_level,
+            curriculumStandard
+          );
+        }
+        cacheDb.exec('COMMIT;');
+      } catch (sqErr) {
+        try { cacheDb.exec('ROLLBACK;'); } catch {}
+        throw sqErr;
+      }
+    } catch (e) {
+      if (!pool) throw e;
+    }
+  }
+
+  const totalMarks = await recalculateExamTotalMarks(schoolId, examId);
+  return { insertedCount: prepared.length, totalMarks };
+}
+
+// POST /api/v1/cbt/auto-generate-exam
+// 1-Click Automated Curriculum-Standard CBT Builder for Schools (Zero Manual Question Setting)
+cbtRouter.post(
+  '/auto-generate-exam',
+  requireAuth,
+  requireTenant,
+  requireRole(CBT_AUTHOR_ROLES),
+  async (req: AuthenticatedRequest, res) => {
+    const schoolId = req.targetSchoolId!;
+    const b = req.body || {};
+
+    let classId: string | null = b.class_id ? String(b.class_id).trim() : null;
+    let className: string = b.class_name ? String(b.class_name).trim() : 'All Classes';
+    if (classId === 'ALL' || classId === 'SCHOOL_WIDE' || classId === '') {
+      classId = null;
+      if (!b.class_name) className = 'All Classes';
+    } else if (classId) {
+      const cls = await dbGet(
+        `SELECT id, name FROM classes WHERE id = $1 AND school_id = $2`,
+        `SELECT id, name FROM classes WHERE id = ? AND school_id = ?`,
+        [classId, schoolId]
+      );
+      if (!cls) {
+        return res.status(400).json({ error: 'INVALID_CLASS', message: 'Selected class does not belong to this school.' });
+      }
+      className = cls.name;
+    }
+
+    let classArmId: string | null = b.class_arm_id ? String(b.class_arm_id).trim() : null;
+    let classArmName: string | null = null;
+    if (classArmId && classId) {
+      const arm = await dbGet(
+        `SELECT id, name FROM class_arms WHERE id = $1 AND school_id = $2 AND class_id = $3`,
+        `SELECT id, name FROM class_arms WHERE id = ? AND school_id = ? AND class_id = ?`,
+        [classArmId, schoolId, classId]
+      );
+      if (arm) {
+        classArmName = arm.name;
+      } else {
+        classArmId = null;
+      }
+    } else {
+      classArmId = null;
+    }
+
+    let subjectId: string | null = b.subject_id ? String(b.subject_id).trim() : null;
+    let subjectName = String(b.subject_name || '').trim();
+    if (subjectId) {
+      const subj = await dbGet(
+        `SELECT id, name FROM subjects WHERE id = $1 AND school_id = $2`,
+        `SELECT id, name FROM subjects WHERE id = ? AND school_id = ?`,
+        [subjectId, schoolId]
+      );
+      if (subj) {
+        subjectName = subj.name;
+      } else {
+        subjectId = null;
+      }
+    }
+    if (!subjectName) {
+      return res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Subject name is required.' });
+    }
+
+    const inferred = inferEducationStageFromClassName(className);
+    const stageSpec = getEducationStage((b.education_stage as EducationStageId) || inferred.stage);
+    const stdSpec = getCurriculumStandard((b.curriculum_standard as CurriculumStandardId) || 'BLENDED_GLOBAL');
+    const ageRange = String(b.target_age_range || stageSpec.ageRange).trim();
+    const difficulty = (['FOUNDATIONAL', 'STANDARD', 'HONORS'].includes(String(b.difficulty_level || '').toUpperCase())
+      ? String(b.difficulty_level).toUpperCase()
+      : 'STANDARD') as DifficultyLevelId;
+    const questionCount = Math.max(5, Math.min(40, Number(b.question_count || stageSpec.recommendedQuestions) || 15));
+    const marksPerQuestion = Math.max(0.5, Math.min(10, Number(b.marks_per_question || 1) || 1));
+    const durationMinutes = Math.max(
+      5,
+      Math.min(180, Number(b.duration_minutes || Math.max(10, Math.round(questionCount * 1.25))) || stageSpec.recommendedDurationMinutes)
+    );
+    const passMarkPercent = Math.max(0, Math.min(100, Number(b.pass_mark_percent ?? 50)));
+    const maxAttempts = Math.max(1, Math.min(10, Number(b.max_attempts || 1) || 1));
+    const examMode = ['CA_TEST', 'TERM_EXAM', 'MOCK', 'PRACTICE', 'ENTRANCE'].includes(String(b.exam_mode || '').toUpperCase())
+      ? String(b.exam_mode).toUpperCase()
+      : 'TERM_EXAM';
+    const topicFocus = b.topic_focus ? String(b.topic_focus).trim() : null;
+    const linkedExaminationId = b.linked_examination_id ? String(b.linked_examination_id).trim() : null;
+    const syncScoreTarget = ['NONE', 'CA', 'EXAM'].includes(String(b.sync_score_target || '').toUpperCase())
+      ? String(b.sync_score_target).toUpperCase()
+      : linkedExaminationId
+        ? 'EXAM'
+        : 'NONE';
+    const autoSyncToResults = linkedExaminationId && syncScoreTarget !== 'NONE' && (b.auto_sync_to_results === true || b.auto_sync_to_results === 1) ? 1 : 0;
+    const rewardsEnabled = b.rewards_enabled === false || b.rewards_enabled === 0 ? 0 : 1;
+    const publishImmediately = b.publish_immediately === true || b.status === 'PUBLISHED';
+
+    const title =
+      String(b.title || '').trim() ||
+      `${className === 'All Classes' ? stageSpec.shortLabel : className} ${subjectName} · ${stdSpec.shortLabel} CBT`;
+
+    // Generate high-quality curriculum-aligned questions first so we never create orphan empty exams on failure
+    let generated;
+    try {
+      generated = await generateStandardCbtQuestions({
+        subjectName,
+        classLabel: className === 'All Classes' ? stageSpec.label : className,
+        educationStage: stageSpec.id,
+        ageRange,
+        curriculumStandard: stdSpec.id,
+        difficulty,
+        questionCount,
+        topicFocus,
+        marksPerQuestion,
+      });
+    } catch (aiErr: any) {
+      return res.status(aiErr?.status || 502).json({
+        error: aiErr?.code || 'AI_GENERATION_FAILED',
+        message: aiErr?.message || 'Unable to generate curriculum-standard CBT questions.',
+      });
+    }
+
+    const examId = newId('cbt');
+    const createdByName = (req.user?.full_name || '').trim() || 'School Staff';
+    const initialStatus = publishImmediately ? 'PUBLISHED' : 'DRAFT';
+
+    await execWrite(
+      `INSERT INTO cbt_exams (
+        id, school_id, title, description, instructions,
+        class_id, class_name, class_arm_id, class_arm_name,
+        subject_id, subject_name, academic_session_id, term_id,
+        linked_examination_id, sync_score_target, exam_mode,
+        duration_minutes, total_marks, pass_mark_percent, max_attempts,
+        shuffle_questions, shuffle_options, show_result_immediately, show_correct_answers,
+        access_code, starts_at, ends_at, status, created_by, created_by_name,
+        curriculum_standard, education_stage, target_age_range, difficulty_level,
+        topic_focus, is_ai_generated, auto_sync_to_results, rewards_enabled
+      ) VALUES (
+        $1, $2, $3, $4, $5,
+        $6, $7, $8, $9,
+        $10, $11, $12, $13,
+        $14, $15, $16,
+        $17, 0, $18, $19,
+        1, 0, $20, $21,
+        $22, $23, $24, $25, $26, $27,
+        $28, $29, $30, $31,
+        $32, 1, $33, $34
+      )`,
+      `INSERT INTO cbt_exams (
+        id, school_id, title, description, instructions,
+        class_id, class_name, class_arm_id, class_arm_name,
+        subject_id, subject_name, academic_session_id, term_id,
+        linked_examination_id, sync_score_target, exam_mode,
+        duration_minutes, total_marks, pass_mark_percent, max_attempts,
+        shuffle_questions, shuffle_options, show_result_immediately, show_correct_answers,
+        access_code, starts_at, ends_at, status, created_by, created_by_name,
+        curriculum_standard, education_stage, target_age_range, difficulty_level,
+        topic_focus, is_ai_generated, auto_sync_to_results, rewards_enabled
+      ) VALUES (
+        ?, ?, ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, ?,
+        ?, 0, ?, ?,
+        1, 0, ?, ?,
+        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, 1, ?, ?
+      )`,
+      [
+        examId,
+        schoolId,
+        title,
+        b.description
+          ? String(b.description).trim()
+          : `${stdSpec.label} standard assessment tailored for ${className} (${ageRange}).`,
+        b.instructions
+          ? String(b.instructions).trim()
+          : `Read each question carefully and choose the best answer. Your work is auto-saved every second and scored immediately upon submission.`,
+        classId,
+        className,
+        classArmId,
+        classArmName,
+        subjectId,
+        subjectName,
+        b.academic_session_id ? String(b.academic_session_id).trim() : null,
+        b.term_id ? String(b.term_id).trim() : null,
+        linkedExaminationId,
+        syncScoreTarget,
+        examMode,
+        durationMinutes,
+        passMarkPercent,
+        maxAttempts,
+        b.show_result_immediately === false || b.show_result_immediately === 0 ? 0 : 1,
+        b.show_correct_answers === false || b.show_correct_answers === 0 ? 0 : 1,
+        b.access_code ? String(b.access_code).trim().toUpperCase() : null,
+        b.starts_at ? String(b.starts_at).trim() : null,
+        b.ends_at ? String(b.ends_at).trim() : null,
+        initialStatus,
+        req.user?.id || null,
+        createdByName,
+        stdSpec.id,
+        stageSpec.id,
+        ageRange,
+        difficulty,
+        topicFocus,
+        autoSyncToResults,
+        rewardsEnabled,
+      ]
+    );
+
+    const { insertedCount, totalMarks } = await insertGeneratedQuestionsForExam({
+      schoolId,
+      examId,
+      curriculumStandard: stdSpec.id,
+      questions: generated.questions,
+    });
+
+    const createdExam = await dbGet(
+      `SELECT * FROM cbt_exams WHERE id = $1 AND school_id = $2`,
+      `SELECT * FROM cbt_exams WHERE id = ? AND school_id = ?`,
+      [examId, schoolId]
+    );
+    const savedQuestions = await dbAll(
+      `SELECT * FROM cbt_questions WHERE school_id = $1 AND cbt_exam_id = $2 AND (is_deleted = 0 OR is_deleted IS NULL) ORDER BY question_order ASC`,
+      `SELECT * FROM cbt_questions WHERE school_id = ? AND cbt_exam_id = ? AND (is_deleted = 0 OR is_deleted IS NULL) ORDER BY question_order ASC`,
+      [schoolId, examId]
+    );
+
+    logAudit({
+      schoolId,
+      actorId: req.user?.id || null,
+      actorEmail: req.user?.email || null,
+      action: 'AI_AUTO_GENERATE_CBT_EXAM',
+      entity: 'cbt_exams',
+      entityId: examId,
+      metadata: {
+        title,
+        subjectName,
+        className,
+        curriculumStandard: stdSpec.id,
+        educationStage: stageSpec.id,
+        difficulty,
+        generatedCount: insertedCount,
+        autoSyncToResults: autoSyncToResults === 1,
+        published: initialStatus === 'PUBLISHED',
+      },
+      ipAddress: req.ip,
+    });
+
+    return res.status(201).json({
+      success: true,
+      exam: { ...createdExam, question_count: insertedCount, total_marks: totalMarks },
+      questions: savedQuestions,
+      generatedCount: insertedCount,
+      model: generated.model,
+      message: `Generated ${insertedCount} ${stdSpec.shortLabel} standard question(s) for ${className} ${subjectName}.`,
+    });
+  }
+);
+
+// POST /api/v1/cbt/exams/:id/generate-questions
+// Append or replace AI-generated curriculum questions in an existing school exam
+cbtRouter.post(
+  '/exams/:id/generate-questions',
+  requireAuth,
+  requireTenant,
+  requireRole(CBT_AUTHOR_ROLES),
+  async (req: AuthenticatedRequest, res) => {
+    const schoolId = req.targetSchoolId!;
+    const examId = String(req.params.id || '');
+    const exam = await dbGet(
+      `SELECT * FROM cbt_exams WHERE id = $1 AND school_id = $2 AND (is_deleted = 0 OR is_deleted IS NULL)`,
+      `SELECT * FROM cbt_exams WHERE id = ? AND school_id = ? AND (is_deleted = 0 OR is_deleted IS NULL)`,
+      [examId, schoolId]
+    );
+    if (!exam) {
+      return res.status(404).json({ error: 'NOT_FOUND', message: 'CBT exam not found.' });
+    }
+
+    const b = req.body || {};
+    const inferred = inferEducationStageFromClassName(exam.class_name);
+    const stageSpec = getEducationStage((b.education_stage as EducationStageId) || exam.education_stage || inferred.stage);
+    const stdSpec = getCurriculumStandard((b.curriculum_standard as CurriculumStandardId) || exam.curriculum_standard || 'BLENDED_GLOBAL');
+    const difficulty = (['FOUNDATIONAL', 'STANDARD', 'HONORS'].includes(String(b.difficulty_level || exam.difficulty_level || '').toUpperCase())
+      ? String(b.difficulty_level || exam.difficulty_level).toUpperCase()
+      : 'STANDARD') as DifficultyLevelId;
+    const count = Math.max(1, Math.min(35, Number(b.question_count || 10) || 10));
+    const replaceExisting = b.replace_existing === true;
+    const topicFocus = b.topic_focus !== undefined ? String(b.topic_focus || '').trim() || null : exam.topic_focus || null;
+
+    const existingQuestions = replaceExisting
+      ? []
+      : await dbAll(
+          `SELECT question_text FROM cbt_questions WHERE school_id = $1 AND cbt_exam_id = $2 AND (is_deleted = 0 OR is_deleted IS NULL)`,
+          `SELECT question_text FROM cbt_questions WHERE school_id = ? AND cbt_exam_id = ? AND (is_deleted = 0 OR is_deleted IS NULL)`,
+          [schoolId, examId]
+        );
+
+    let generated;
+    try {
+      generated = await generateStandardCbtQuestions({
+        subjectName: exam.subject_name,
+        classLabel: exam.class_name && exam.class_name !== 'All Classes' ? exam.class_name : stageSpec.label,
+        educationStage: stageSpec.id,
+        ageRange: exam.target_age_range || stageSpec.ageRange,
+        curriculumStandard: stdSpec.id,
+        difficulty,
+        questionCount: count,
+        topicFocus,
+        marksPerQuestion: Number(b.marks_per_question || 1) || 1,
+        excludeStems: existingQuestions.map((q: any) => String(q.question_text || '')),
+      });
+    } catch (aiErr: any) {
+      return res.status(aiErr?.status || 502).json({
+        error: aiErr?.code || 'AI_GENERATION_FAILED',
+        message: aiErr?.message || 'Unable to generate AI questions.',
+      });
+    }
+
+    const { insertedCount, totalMarks } = await insertGeneratedQuestionsForExam({
+      schoolId,
+      examId,
+      curriculumStandard: stdSpec.id,
+      questions: generated.questions,
+      replaceExisting,
+    });
+
+    await execWrite(
+      `UPDATE cbt_exams SET is_ai_generated = 1, curriculum_standard = $1, education_stage = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $3 AND school_id = $4`,
+      `UPDATE cbt_exams SET is_ai_generated = 1, curriculum_standard = ?, education_stage = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND school_id = ?`,
+      [stdSpec.id, stageSpec.id, examId, schoolId]
+    );
+
+    const questions = await dbAll(
+      `SELECT * FROM cbt_questions WHERE school_id = $1 AND cbt_exam_id = $2 AND (is_deleted = 0 OR is_deleted IS NULL) ORDER BY question_order ASC`,
+      `SELECT * FROM cbt_questions WHERE school_id = ? AND cbt_exam_id = ? AND (is_deleted = 0 OR is_deleted IS NULL) ORDER BY question_order ASC`,
+      [schoolId, examId]
+    );
+
+    return res.status(201).json({
+      success: true,
+      generatedCount: insertedCount,
+      total_marks: totalMarks,
+      questions,
+      message: `${replaceExisting ? 'Replaced bank with' : 'Added'} ${insertedCount} curriculum-standard question(s).`,
+    });
+  }
+);
+
+// POST /api/v1/cbt/exams/:id/questions/:qid/regenerate
+// Allows School Admins & Teachers to regenerate any single question with one click
+cbtRouter.post(
+  '/exams/:id/questions/:qid/regenerate',
+  requireAuth,
+  requireTenant,
+  requireRole(CBT_AUTHOR_ROLES),
+  async (req: AuthenticatedRequest, res) => {
+    const schoolId = req.targetSchoolId!;
+    const examId = String(req.params.id || '');
+    const qid = String(req.params.qid || '');
+
+    const exam = await dbGet(
+      `SELECT * FROM cbt_exams WHERE id = $1 AND school_id = $2 AND (is_deleted = 0 OR is_deleted IS NULL)`,
+      `SELECT * FROM cbt_exams WHERE id = ? AND school_id = ? AND (is_deleted = 0 OR is_deleted IS NULL)`,
+      [examId, schoolId]
+    );
+    const existingQ = await dbGet(
+      `SELECT * FROM cbt_questions WHERE id = $1 AND cbt_exam_id = $2 AND school_id = $3 AND (is_deleted = 0 OR is_deleted IS NULL)`,
+      `SELECT * FROM cbt_questions WHERE id = ? AND cbt_exam_id = ? AND school_id = ? AND (is_deleted = 0 OR is_deleted IS NULL)`,
+      [qid, examId, schoolId]
+    );
+    if (!exam || !existingQ) {
+      return res.status(404).json({ error: 'NOT_FOUND', message: 'CBT exam or question not found.' });
+    }
+
+    const otherQs = await dbAll(
+      `SELECT question_text FROM cbt_questions WHERE school_id = $1 AND cbt_exam_id = $2 AND (is_deleted = 0 OR is_deleted IS NULL)`,
+      `SELECT question_text FROM cbt_questions WHERE school_id = ? AND cbt_exam_id = ? AND (is_deleted = 0 OR is_deleted IS NULL)`,
+      [schoolId, examId]
+    );
+
+    const inferred = inferEducationStageFromClassName(exam.class_name);
+    const stageSpec = getEducationStage(exam.education_stage || inferred.stage);
+    const stdSpec = getCurriculumStandard(exam.curriculum_standard || 'BLENDED_GLOBAL');
+
+    let generated;
+    try {
+      generated = await generateStandardCbtQuestions({
+        subjectName: exam.subject_name,
+        classLabel: exam.class_name && exam.class_name !== 'All Classes' ? exam.class_name : stageSpec.label,
+        educationStage: stageSpec.id,
+        ageRange: exam.target_age_range || stageSpec.ageRange,
+        curriculumStandard: stdSpec.id,
+        difficulty: (exam.difficulty_level || 'STANDARD') as DifficultyLevelId,
+        questionCount: 1,
+        topicFocus: req.body?.topic_focus || existingQ.topic_tag || exam.topic_focus || null,
+        marksPerQuestion: Number(existingQ.marks || 1),
+        excludeStems: otherQs.map((q: any) => String(q.question_text || '')),
+      });
+    } catch (aiErr: any) {
+      return res.status(aiErr?.status || 502).json({
+        error: aiErr?.code || 'AI_GENERATION_FAILED',
+        message: aiErr?.message || 'Unable to regenerate question.',
+      });
+    }
+
+    const nextQ = generated.questions[0];
+    if (!nextQ) {
+      return res.status(502).json({ error: 'AI_GENERATION_FAILED', message: 'Could not generate a replacement question.' });
+    }
+
+    await execWrite(
+      `UPDATE cbt_questions
+       SET question_type = 'MCQ',
+           question_text = $1,
+           option_a = $2,
+           option_b = $3,
+           option_c = $4,
+           option_d = $5,
+           option_e = NULL,
+           correct_answer = $6,
+           explanation = $7,
+           topic_tag = $8,
+           cognitive_level = $9,
+           curriculum_standard = $10,
+           is_ai_generated = 1,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $11 AND school_id = $12`,
+      `UPDATE cbt_questions
+       SET question_type = 'MCQ',
+           question_text = ?,
+           option_a = ?,
+           option_b = ?,
+           option_c = ?,
+           option_d = ?,
+           option_e = NULL,
+           correct_answer = ?,
+           explanation = ?,
+           topic_tag = ?,
+           cognitive_level = ?,
+           curriculum_standard = ?,
+           is_ai_generated = 1,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = ? AND school_id = ?`,
+      [
+        nextQ.question_text,
+        nextQ.option_a,
+        nextQ.option_b,
+        nextQ.option_c,
+        nextQ.option_d,
+        nextQ.correct_answer,
+        nextQ.explanation,
+        nextQ.topic_tag,
+        nextQ.cognitive_level,
+        stdSpec.id,
+        qid,
+        schoolId,
+      ]
+    );
+
+    const updated = await dbGet(
+      `SELECT * FROM cbt_questions WHERE id = $1`,
+      `SELECT * FROM cbt_questions WHERE id = ?`,
+      [qid]
+    );
+
+    return res.json({ success: true, question: updated, message: 'Question regenerated with fresh curriculum-standard item.' });
+  }
+);
+
+// ==============================================================================
+// 7. SCHOOL CBT REWARDS, MERIT BADGES, CERTIFICATES & HONOR ROLL LEADERBOARD
+// ==============================================================================
+
+// GET /api/v1/cbt/rewards/leaderboard?class_id=...
+cbtRouter.get(
+  '/rewards/leaderboard',
+  requireAuth,
+  requireTenant,
+  requireRole(['STUDENT', 'PARENT', ...CBT_AUTHOR_ROLES]),
+  async (req: AuthenticatedRequest, res) => {
+    const schoolId = req.targetSchoolId!;
+    const classIdFilter = String(req.query.class_id || '').trim();
+
+    const rewardRows = await dbAll(
+      `SELECT r.student_id, r.student_name, r.class_id, r.class_name,
+              SUM(r.xp_points) as total_xp,
+              SUM(r.stars) as total_stars,
+              COUNT(*) as badges_count,
+              MAX(r.created_at) as last_awarded_at
+       FROM cbt_student_rewards r
+       WHERE r.school_id = $1
+       GROUP BY r.student_id, r.student_name, r.class_id, r.class_name
+       ORDER BY total_xp DESC, total_stars DESC`,
+      `SELECT r.student_id, r.student_name, r.class_id, r.class_name,
+              SUM(r.xp_points) as total_xp,
+              SUM(r.stars) as total_stars,
+              COUNT(*) as badges_count,
+              MAX(r.created_at) as last_awarded_at
+       FROM cbt_student_rewards r
+       WHERE r.school_id = ?
+       GROUP BY r.student_id, r.student_name, r.class_id, r.class_name
+       ORDER BY total_xp DESC, total_stars DESC`,
+      [schoolId]
+    );
+
+    const attemptStats = await dbAll(
+      `SELECT student_id,
+              COUNT(*) as exams_completed,
+              ROUND(AVG(percentage), 1) as avg_percentage,
+              MAX(percentage) as best_percentage
+       FROM cbt_attempts
+       WHERE school_id = $1 AND status IN ('SUBMITTED', 'AUTO_SUBMITTED')
+       GROUP BY student_id`,
+      `SELECT student_id,
+              COUNT(*) as exams_completed,
+              ROUND(AVG(percentage), 1) as avg_percentage,
+              MAX(percentage) as best_percentage
+       FROM cbt_attempts
+       WHERE school_id = ? AND status IN ('SUBMITTED', 'AUTO_SUBMITTED')
+       GROUP BY student_id`,
+      [schoolId]
+    );
+    const statsMap = new Map(attemptStats.map((s: any) => [String(s.student_id), s]));
+
+    const filtered = rewardRows.filter((row: any) => {
+      if (classIdFilter && classIdFilter !== 'ALL') {
+        return String(row.class_id || '') === classIdFilter;
+      }
+      return true;
+    });
+
+    const leaderboard = filtered.slice(0, 50).map((row: any, index: number) => {
+      const st = statsMap.get(String(row.student_id));
+      const totalXp = Number(row.total_xp || 0);
+      const scholarRankTitle =
+        totalXp >= 1000
+          ? 'Grand Distinction Fellow'
+          : totalXp >= 500
+            ? 'Platinum Honor Scholar'
+            : totalXp >= 250
+              ? 'Gold Merit Scholar'
+              : totalXp >= 100
+                ? 'Silver Achiever'
+                : 'Rising Scholar';
+      return {
+        rank: index + 1,
+        student_id: row.student_id,
+        student_name: row.student_name,
+        class_id: row.class_id || null,
+        class_name: row.class_name || 'Student',
+        total_xp: totalXp,
+        total_stars: Number(row.total_stars || 0),
+        badges_count: Number(row.badges_count || 0),
+        exams_completed: Number(st?.exams_completed || 0),
+        avg_percentage: st?.avg_percentage !== null && st?.avg_percentage !== undefined ? Number(st.avg_percentage) : null,
+        best_percentage: st?.best_percentage !== null && st?.best_percentage !== undefined ? Number(st.best_percentage) : null,
+        scholar_title: scholarRankTitle,
+        last_awarded_at: row.last_awarded_at || null,
+      };
+    });
+
+    return res.json({ success: true, leaderboard });
+  }
+);
+
+// GET /api/v1/cbt/student/rewards
+cbtRouter.get(
+  '/student/rewards',
+  requireAuth,
+  requireTenant,
+  requireRole(['STUDENT', ...ADMIN_ONLY_ROLES]),
+  async (req: AuthenticatedRequest, res) => {
+    const schoolId = req.targetSchoolId!;
+    const student = await getStudentForUser(schoolId, req.user!.id);
+    if (!student) {
+      return res.status(404).json({ error: 'STUDENT_PROFILE_NOT_FOUND', message: 'Student profile not found.' });
+    }
+
+    const rewards = await dbAll(
+      `SELECT r.*, e.title as exam_title, e.subject_name
+       FROM cbt_student_rewards r
+       LEFT JOIN cbt_exams e ON r.cbt_exam_id = e.id
+       WHERE r.school_id = $1 AND r.student_id = $2
+       ORDER BY r.created_at DESC`,
+      `SELECT r.*, e.title as exam_title, e.subject_name
+       FROM cbt_student_rewards r
+       LEFT JOIN cbt_exams e ON r.cbt_exam_id = e.id
+       WHERE r.school_id = ? AND r.student_id = ?
+       ORDER BY r.created_at DESC`,
+      [schoolId, student.id]
+    );
+
+    const totalXp = rewards.reduce((sum: number, r: any) => sum + Number(r.xp_points || 0), 0);
+    const totalStars = rewards.reduce((sum: number, r: any) => sum + Number(r.stars || 0), 0);
+
+    // Compute student's school-wide XP rank
+    const allTotals = await dbAll(
+      `SELECT student_id, SUM(xp_points) as total_xp
+       FROM cbt_student_rewards
+       WHERE school_id = $1
+       GROUP BY student_id
+       ORDER BY total_xp DESC`,
+      `SELECT student_id, SUM(xp_points) as total_xp
+       FROM cbt_student_rewards
+       WHERE school_id = ?
+       GROUP BY student_id
+       ORDER BY total_xp DESC`,
+      [schoolId]
+    );
+    const rankIdx = allTotals.findIndex((r: any) => String(r.student_id) === String(student.id));
+    const schoolRank = rankIdx >= 0 ? rankIdx + 1 : null;
+
+    const scholarTitle =
+      totalXp >= 1000
+        ? 'Grand Distinction Fellow'
+        : totalXp >= 500
+          ? 'Platinum Honor Scholar'
+          : totalXp >= 250
+            ? 'Gold Merit Scholar'
+            : totalXp >= 100
+              ? 'Silver Achiever'
+              : 'Rising Scholar';
+
+    return res.json({
+      success: true,
+      summary: {
+        total_xp: totalXp,
+        total_stars: totalStars,
+        badges_count: rewards.length,
+        school_rank: schoolRank,
+        total_ranked_students: allTotals.length,
+        scholar_title: scholarTitle,
+      },
+      rewards: rewards.map((r: any) => ({
+        id: r.id,
+        reward_type: r.source_type || 'CBT_AUTO',
+        reward_tier: r.reward_tier,
+        badge_title: r.badge_title,
+        xp_points: Number(r.xp_points || 0),
+        stars: Number(r.stars || 0),
+        certificate_code: r.certificate_code || null,
+        exam_title: r.exam_title || null,
+        subject_name: r.subject_name || null,
+        awarded_by_name: r.awarded_by_name || 'BursarIQ CBT Engine',
+        notes: r.remarks || null,
+        created_at: r.created_at,
+      })),
+    });
+  }
+);
+
+// POST /api/v1/cbt/rewards/award
+// Gives School Admins & Teachers authority to grant bonus merit badges & XP to students
+cbtRouter.post(
+  '/rewards/award',
+  requireAuth,
+  requireTenant,
+  requireRole(CBT_AUTHOR_ROLES),
+  async (req: AuthenticatedRequest, res) => {
+    const schoolId = req.targetSchoolId!;
+    const b = req.body || {};
+    const studentId = String(b.student_id || '').trim();
+    const badgeTitle = String(b.badge_title || '').trim();
+    const xpPoints = Math.max(10, Math.min(500, Number(b.xp_points || 50) || 50));
+    const stars = Math.max(1, Math.min(5, Number(b.stars || 3) || 3));
+    const rewardTier = String(b.reward_tier || 'ADMIN_MERIT_AWARD').trim().toUpperCase();
+    const notes = b.notes ? String(b.notes).trim() : null;
+
+    if (!studentId || !badgeTitle) {
+      return res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Select a student and enter a merit badge title.' });
+    }
+
+    const student = await dbGet(
+      `SELECT s.id, s.full_name, s.class_id, c.name as class_name
+       FROM students s
+       LEFT JOIN classes c ON s.class_id = c.id
+       WHERE s.id = $1 AND s.school_id = $2 AND (s.is_deleted = 0 OR s.is_deleted IS NULL)`,
+      `SELECT s.id, s.full_name, s.class_id, c.name as class_name
+       FROM students s
+       LEFT JOIN classes c ON s.class_id = c.id
+       WHERE s.id = ? AND s.school_id = ? AND (s.is_deleted = 0 OR s.is_deleted IS NULL)`,
+      [studentId, schoolId]
+    );
+    if (!student) {
+      return res.status(404).json({ error: 'STUDENT_NOT_FOUND', message: 'Student not found in this school.' });
+    }
+
+    const rewardId = newId('cbtr');
+    const certCode = generateCertificateCode('SCH');
+    const awardedByName = (req.user?.full_name || '').trim() || 'School Administrator';
+
+    await execWrite(
+      `INSERT INTO cbt_student_rewards (
+        id, school_id, student_id, student_name, class_id, class_name,
+        cbt_exam_id, cbt_attempt_id, source_type, reward_tier, badge_title,
+        xp_points, stars, certificate_code, awarded_by_user_id, awarded_by_name, remarks
+      ) VALUES ($1, $2, $3, $4, $5, $6, NULL, NULL, 'ADMIN_BONUS', $7, $8, $9, $10, $11, $12, $13, $14)`,
+      `INSERT INTO cbt_student_rewards (
+        id, school_id, student_id, student_name, class_id, class_name,
+        cbt_exam_id, cbt_attempt_id, source_type, reward_tier, badge_title,
+        xp_points, stars, certificate_code, awarded_by_user_id, awarded_by_name, remarks
+      ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, 'ADMIN_BONUS', ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        rewardId,
+        schoolId,
+        student.id,
+        student.full_name,
+        student.class_id || null,
+        student.class_name || null,
+        rewardTier,
+        badgeTitle,
+        xpPoints,
+        stars,
+        certCode,
+        req.user?.id || null,
+        awardedByName,
+        notes,
+      ]
+    );
+
+    logAudit({
+      schoolId,
+      actorId: req.user?.id || null,
+      actorEmail: req.user?.email || null,
+      action: 'AWARD_CBT_BONUS_MERIT',
+      entity: 'cbt_student_rewards',
+      entityId: rewardId,
+      metadata: { studentId: student.id, studentName: student.full_name, badgeTitle, xpPoints, stars },
+      ipAddress: req.ip,
+    });
+
+    return res.status(201).json({
+      success: true,
+      reward: {
+        id: rewardId,
+        student_id: student.id,
+        student_name: student.full_name,
+        badge_title: badgeTitle,
+        xp_points: xpPoints,
+        stars,
+        certificate_code: certCode,
+        awarded_by_name: awardedByName,
+      },
+      message: `Awarded "${badgeTitle}" (+${xpPoints} XP) to ${student.full_name}.`,
     });
   }
 );

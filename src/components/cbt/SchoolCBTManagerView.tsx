@@ -3,6 +3,7 @@ import {
   AlertCircle,
   ArrowLeft,
   ArrowUpRight,
+  Award,
   BarChart3,
   BookOpen,
   Check,
@@ -21,7 +22,10 @@ import {
   Save,
   Search,
   Send,
+  Sparkles,
+  Star,
   Trash2,
+  Trophy,
   Upload,
   Users,
   X,
@@ -29,14 +33,18 @@ import {
 import { api } from '../../services/api.js';
 import { useAuth } from '../../context/AuthContext.js';
 import {
+  CbtCurriculumStandardSpec,
+  CbtEducationStageSpec,
   CbtExamItem,
   CbtExamMode,
   CbtExamResultsResponse,
+  CbtLeaderboardEntry,
   CbtQuestionItem,
   CbtQuestionType,
   CbtReviewItem,
   ClassItem,
   ExaminationItem,
+  Student,
   SubjectItem,
 } from '../../types/index.js';
 import { compressImageFileToDataUrl } from '../../utils/imageUpload.js';
@@ -92,6 +100,13 @@ export const SchoolCBTManagerView: React.FC<SchoolCBTManagerViewProps> = ({ isAd
   const [classes, setClasses] = useState<ClassItem[]>([]);
   const [subjects, setSubjects] = useState<SubjectItem[]>([]);
   const [reportExams, setReportExams] = useState<ExaminationItem[]>([]);
+  const [students, setStudents] = useState<Student[]>([]);
+  const [curriculumStandards, setCurriculumStandards] = useState<CbtCurriculumStandardSpec[]>([]);
+  const [educationStages, setEducationStages] = useState<CbtEducationStageSpec[]>([]);
+  const [classStageHints, setClassStageHints] = useState<Array<{ class_id: string; class_name: string; stage: string; ageRange: string }>>([]);
+  const [leaderboard, setLeaderboard] = useState<CbtLeaderboardEntry[]>([]);
+  const [leaderboardClassFilter, setLeaderboardClassFilter] = useState('ALL');
+  const [directoryTab, setDirectoryTab] = useState<'exams' | 'rewards'>('exams');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -107,6 +122,50 @@ export const SchoolCBTManagerView: React.FC<SchoolCBTManagerViewProps> = ({ isAd
   const [questions, setQuestions] = useState<CbtQuestionItem[]>([]);
   const [resultsData, setResultsData] = useState<CbtExamResultsResponse | null>(null);
   const [studioLoading, setStudioLoading] = useState(false);
+
+  // 1-Click AI Standard CBT Generator Wizard Modal
+  const [aiWizardOpen, setAiWizardOpen] = useState(false);
+  const [aiGenerating, setAiGenerating] = useState(false);
+  const [aiWizard, setAiWizard] = useState({
+    class_id: 'ALL',
+    education_stage: 'JUNIOR_SECONDARY',
+    target_age_range: 'Ages 11–14',
+    subject_id: '',
+    subject_name: 'Mathematics',
+    curriculum_standard: 'BLENDED_GLOBAL',
+    difficulty_level: 'STANDARD' as 'FOUNDATIONAL' | 'STANDARD' | 'HONORS',
+    question_count: 15,
+    duration_minutes: 25,
+    exam_mode: 'TERM_EXAM' as CbtExamMode,
+    topic_focus: '',
+    title: '',
+    linked_examination_id: '',
+    sync_score_target: 'EXAM' as 'NONE' | 'CA' | 'EXAM',
+    auto_sync_to_results: true,
+    rewards_enabled: true,
+    publish_immediately: true,
+  });
+
+  // In-Studio AI Question Bank Generator Modal & Single Question Regenerator
+  const [aiBankModalOpen, setAiBankModalOpen] = useState(false);
+  const [aiBankForm, setAiBankForm] = useState({
+    question_count: 10,
+    curriculum_standard: 'BLENDED_GLOBAL',
+    difficulty_level: 'STANDARD' as 'FOUNDATIONAL' | 'STANDARD' | 'HONORS',
+    topic_focus: '',
+    replace_existing: false,
+  });
+  const [regeneratingQid, setRegeneratingQid] = useState<string | null>(null);
+
+  // Admin Bonus Merit Award Form
+  const [awardForm, setAwardForm] = useState({
+    student_id: '',
+    badge_title: 'Academic Excellence Merit Star',
+    xp_points: 75,
+    stars: 4,
+    notes: '',
+  });
+  const [awardingMerit, setAwardingMerit] = useState(false);
 
   // Create / Edit Exam Modal
   const [examModalOpen, setExamModalOpen] = useState(false);
@@ -128,6 +187,10 @@ export const SchoolCBTManagerView: React.FC<SchoolCBTManagerViewProps> = ({ isAd
     shuffle_questions: true,
     show_result_immediately: true,
     show_correct_answers: true,
+    linked_examination_id: '',
+    sync_score_target: 'NONE' as 'NONE' | 'CA' | 'EXAM',
+    auto_sync_to_results: false,
+    rewards_enabled: true,
   });
 
   // Add / Edit Question Form
@@ -169,16 +232,24 @@ export const SchoolCBTManagerView: React.FC<SchoolCBTManagerViewProps> = ({ isAd
   const loadDirectory = async () => {
     setLoading(true);
     try {
-      const [examsRes, clsRes, subRes, perfExamsRes] = await Promise.all([
+      const [examsRes, clsRes, subRes, perfExamsRes, catalogRes, lbRes, studRes] = await Promise.all([
         api.getCbtExams(),
         api.getSchoolClasses().catch(() => ({ classes: [] })),
         api.getSubjects().catch(() => ({ subjects: [] })),
         api.getExaminations().catch(() => ({ examinations: [] })),
+        api.getCbtCurriculumCatalog().catch(() => ({ standards: [], stages: [], classStageHints: [] })),
+        api.getCbtRewardsLeaderboard().catch(() => ({ leaderboard: [] })),
+        api.getSchoolStudents({ limit: 500 }).catch(() => ({ students: [] })),
       ]);
       setExams(examsRes.exams || []);
       setClasses(clsRes.classes || []);
       setSubjects(subRes.subjects || []);
       setReportExams(perfExamsRes.examinations || []);
+      setCurriculumStandards(catalogRes.standards || []);
+      setEducationStages(catalogRes.stages || []);
+      setClassStageHints(catalogRes.classStageHints || []);
+      setLeaderboard(lbRes.leaderboard || []);
+      setStudents((studRes as any)?.students || []);
     } catch (err: any) {
       setFeedback({ type: 'err', text: err?.message || 'Failed to load CBT examinations.' });
     } finally {
@@ -189,6 +260,14 @@ export const SchoolCBTManagerView: React.FC<SchoolCBTManagerViewProps> = ({ isAd
   useEffect(() => {
     loadDirectory();
   }, []);
+
+  const loadLeaderboard = async (clsId: string) => {
+    setLeaderboardClassFilter(clsId);
+    try {
+      const res = await api.getCbtRewardsLeaderboard(clsId);
+      setLeaderboard(res.leaderboard || []);
+    } catch {}
+  };
 
   const loadExamStudio = async (exam: CbtExamItem, tab: 'questions' | 'results' = studioTab) => {
     setSelectedExam(exam);
@@ -228,6 +307,131 @@ export const SchoolCBTManagerView: React.FC<SchoolCBTManagerViewProps> = ({ isAd
     });
   }, [exams, filterClassId, filterStatus, searchQuery]);
 
+  const openAiWizardModal = () => {
+    const defaultClass = classes[0];
+    const hint = defaultClass ? classStageHints.find((h) => h.class_id === defaultClass.id) : null;
+    const stage = hint?.stage || 'JUNIOR_SECONDARY';
+    const stageSpec = educationStages.find((s) => s.id === stage);
+    const defaultSubject = subjects[0];
+    setAiWizard({
+      class_id: defaultClass ? defaultClass.id : 'ALL',
+      education_stage: stage,
+      target_age_range: hint?.ageRange || stageSpec?.ageRange || 'Ages 11–14',
+      subject_id: defaultSubject ? defaultSubject.id : '',
+      subject_name: defaultSubject ? defaultSubject.name : stageSpec?.subjects[0] || 'Mathematics',
+      curriculum_standard: 'BLENDED_GLOBAL',
+      difficulty_level: 'STANDARD',
+      question_count: stageSpec?.recommendedQuestions || 15,
+      duration_minutes: stageSpec?.recommendedDurationMinutes || 25,
+      exam_mode: 'TERM_EXAM',
+      topic_focus: '',
+      title: '',
+      linked_examination_id: reportExams[0]?.id || '',
+      sync_score_target: reportExams[0] ? 'EXAM' : 'NONE',
+      auto_sync_to_results: Boolean(reportExams[0]),
+      rewards_enabled: true,
+      publish_immediately: true,
+    });
+    setAiWizardOpen(true);
+  };
+
+  const handleAutoGenerateExam = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAiGenerating(true);
+    setFeedback(null);
+    try {
+      const res = await api.autoGenerateCbtExam({
+        title: aiWizard.title.trim() || undefined,
+        class_id: aiWizard.class_id === 'ALL' ? null : aiWizard.class_id,
+        education_stage: aiWizard.education_stage,
+        target_age_range: aiWizard.target_age_range,
+        subject_id: aiWizard.subject_id || null,
+        subject_name: aiWizard.subject_name.trim(),
+        curriculum_standard: aiWizard.curriculum_standard,
+        difficulty_level: aiWizard.difficulty_level,
+        question_count: Number(aiWizard.question_count) || 15,
+        duration_minutes: Number(aiWizard.duration_minutes) || 25,
+        exam_mode: aiWizard.exam_mode,
+        topic_focus: aiWizard.topic_focus.trim() || undefined,
+        linked_examination_id: aiWizard.linked_examination_id || null,
+        sync_score_target: aiWizard.linked_examination_id ? aiWizard.sync_score_target : 'NONE',
+        auto_sync_to_results: Boolean(aiWizard.linked_examination_id && aiWizard.auto_sync_to_results),
+        rewards_enabled: aiWizard.rewards_enabled,
+        publish_immediately: aiWizard.publish_immediately,
+      });
+      setAiWizardOpen(false);
+      setFeedback({ type: 'ok', text: res.message || `Generated ${res.generatedCount} curriculum-standard questions.` });
+      await loadDirectory();
+      await loadExamStudio(res.exam, 'questions');
+    } catch (err: any) {
+      setFeedback({ type: 'err', text: err?.message || 'Unable to auto-generate CBT exam.' });
+    } finally {
+      setAiGenerating(false);
+    }
+  };
+
+  const handleAiGenerateMoreQuestions = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedExam) return;
+    setAiGenerating(true);
+    setFeedback(null);
+    try {
+      const res = await api.generateCbtQuestionsForExam(selectedExam.id, {
+        question_count: Number(aiBankForm.question_count) || 10,
+        curriculum_standard: aiBankForm.curriculum_standard,
+        difficulty_level: aiBankForm.difficulty_level,
+        topic_focus: aiBankForm.topic_focus.trim() || undefined,
+        replace_existing: aiBankForm.replace_existing,
+      });
+      setAiBankModalOpen(false);
+      setFeedback({ type: 'ok', text: res.message });
+      await loadExamStudio(selectedExam, 'questions');
+      await loadDirectory();
+    } catch (err: any) {
+      setFeedback({ type: 'err', text: err?.message || 'Failed to generate AI questions.' });
+    } finally {
+      setAiGenerating(false);
+    }
+  };
+
+  const handleRegenerateQuestion = async (qid: string) => {
+    if (!selectedExam) return;
+    setRegeneratingQid(qid);
+    setFeedback(null);
+    try {
+      const res = await api.regenerateSingleCbtQuestion(selectedExam.id, qid);
+      setQuestions((prev) => prev.map((q) => (q.id === qid ? res.question : q)));
+      setFeedback({ type: 'ok', text: res.message || 'Question regenerated.' });
+    } catch (err: any) {
+      setFeedback({ type: 'err', text: err?.message || 'Could not regenerate question.' });
+    } finally {
+      setRegeneratingQid(null);
+    }
+  };
+
+  const handleAwardBonusMerit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!awardForm.student_id || !awardForm.badge_title.trim()) return;
+    setAwardingMerit(true);
+    setFeedback(null);
+    try {
+      const res = await api.awardCbtBonusMerit({
+        student_id: awardForm.student_id,
+        badge_title: awardForm.badge_title.trim(),
+        xp_points: Number(awardForm.xp_points) || 50,
+        stars: Number(awardForm.stars) || 3,
+        notes: awardForm.notes.trim() || undefined,
+      });
+      setFeedback({ type: 'ok', text: res.message });
+      setAwardForm((prev) => ({ ...prev, notes: '' }));
+      await loadLeaderboard(leaderboardClassFilter);
+    } catch (err: any) {
+      setFeedback({ type: 'err', text: err?.message || 'Failed to award bonus merit badge.' });
+    } finally {
+      setAwardingMerit(false);
+    }
+  };
+
   const openCreateExamModal = () => {
     setEditingExam(null);
     setExamForm({
@@ -247,6 +451,10 @@ export const SchoolCBTManagerView: React.FC<SchoolCBTManagerViewProps> = ({ isAd
       shuffle_questions: true,
       show_result_immediately: true,
       show_correct_answers: true,
+      linked_examination_id: '',
+      sync_score_target: 'NONE',
+      auto_sync_to_results: false,
+      rewards_enabled: true,
     });
     setExamModalOpen(true);
   };
@@ -270,6 +478,10 @@ export const SchoolCBTManagerView: React.FC<SchoolCBTManagerViewProps> = ({ isAd
       shuffle_questions: Number(exam.shuffle_questions ?? 1) === 1,
       show_result_immediately: Number(exam.show_result_immediately ?? 1) === 1,
       show_correct_answers: Number(exam.show_correct_answers ?? 1) === 1,
+      linked_examination_id: exam.linked_examination_id || '',
+      sync_score_target: (exam.sync_score_target as 'NONE' | 'CA' | 'EXAM') || 'NONE',
+      auto_sync_to_results: Number(exam.auto_sync_to_results || 0) === 1,
+      rewards_enabled: Number(exam.rewards_enabled ?? 1) === 1,
     });
     setExamModalOpen(true);
   };
@@ -296,6 +508,10 @@ export const SchoolCBTManagerView: React.FC<SchoolCBTManagerViewProps> = ({ isAd
         shuffle_questions: examForm.shuffle_questions ? 1 : 0,
         show_result_immediately: examForm.show_result_immediately ? 1 : 0,
         show_correct_answers: examForm.show_correct_answers ? 1 : 0,
+        linked_examination_id: examForm.linked_examination_id || null,
+        sync_score_target: examForm.linked_examination_id ? (examForm.sync_score_target === 'NONE' ? 'EXAM' : examForm.sync_score_target) : 'NONE',
+        auto_sync_to_results: examForm.auto_sync_to_results && Boolean(examForm.linked_examination_id) ? 1 : 0,
+        rewards_enabled: examForm.rewards_enabled ? 1 : 0,
       };
 
       if (editingExam) {
@@ -308,7 +524,7 @@ export const SchoolCBTManagerView: React.FC<SchoolCBTManagerViewProps> = ({ isAd
         }
       } else {
         const res = await api.createCbtExam(payload);
-        setFeedback({ type: 'ok', text: `Created CBT Exam "${res.exam.title}". Add questions below to publish it.` });
+        setFeedback({ type: 'ok', text: `Created CBT Exam "${res.exam.title}". Generate AI questions or add manually below.` });
         setExamModalOpen(false);
         await loadDirectory();
         await loadExamStudio(res.exam, 'questions');
@@ -620,14 +836,33 @@ export const SchoolCBTManagerView: React.FC<SchoolCBTManagerViewProps> = ({ isAd
             </div>
 
             {studioTab === 'questions' && (
-              <button
-                type="button"
-                onClick={() => setBulkModalOpen(true)}
-                className="px-3.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                <FileSpreadsheet className="w-3.5 h-3.5" />
-                <span>Smart Bulk Question Importer</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAiBankForm({
+                      question_count: 10,
+                      curriculum_standard: selectedExam.curriculum_standard || 'BLENDED_GLOBAL',
+                      difficulty_level: (selectedExam.difficulty_level as any) || 'STANDARD',
+                      topic_focus: selectedExam.topic_focus || '',
+                      replace_existing: false,
+                    });
+                    setAiBankModalOpen(true);
+                  }}
+                  className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>AI Generate Questions</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBulkModalOpen(true)}
+                  className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  <span>Bulk Importer</span>
+                </button>
+              </div>
             )}
           </div>
         </div>
@@ -880,10 +1115,31 @@ export const SchoolCBTManagerView: React.FC<SchoolCBTManagerViewProps> = ({ isAd
                             <span>{q.question_type}</span>
                             <span>·</span>
                             <span>{q.marks} mark{q.marks === 1 ? '' : 's'}</span>
+                            {q.topic_tag && (
+                              <>
+                                <span>·</span>
+                                <span className="text-emerald-700">{q.topic_tag}</span>
+                              </>
+                            )}
+                            {q.cognitive_level && (
+                              <>
+                                <span>·</span>
+                                <span className="text-slate-500">{q.cognitive_level}</span>
+                              </>
+                            )}
                           </div>
                           <p className="text-sm font-semibold text-slate-900 break-words">{q.question_text}</p>
                         </div>
                         <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            disabled={regeneratingQid === q.id}
+                            onClick={() => handleRegenerateQuestion(q.id)}
+                            className="p-1.5 rounded-lg text-emerald-700 hover:bg-emerald-50 cursor-pointer disabled:opacity-40"
+                            title="Regenerate this question with AI"
+                          >
+                            <Sparkles className={`w-3.5 h-3.5 ${regeneratingQid === q.id ? 'animate-spin' : ''}`} />
+                          </button>
                           <button
                             type="button"
                             onClick={() => {
@@ -1338,6 +1594,111 @@ export const SchoolCBTManagerView: React.FC<SchoolCBTManagerViewProps> = ({ isAd
           </div>
         )}
 
+        {/* IN-STUDIO AI QUESTION BANK GENERATOR MODAL */}
+        {aiBankModalOpen && (
+          <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+            <form
+              onSubmit={handleAiGenerateMoreQuestions}
+              className="bg-white rounded-2xl border border-slate-200 w-full max-w-lg p-6 space-y-4"
+            >
+              <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-emerald-600" />
+                  <span>Generate Standard CBT Questions</span>
+                </h3>
+                <button type="button" onClick={() => setAiBankModalOpen(false)} className="cursor-pointer text-slate-500">
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+              <p className="text-xs text-slate-600">
+                Automatically generate verified curriculum-standard questions for <strong>{selectedExam.subject_name}</strong> ({selectedExam.class_name || 'All Classes'}).
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Curriculum Standard</label>
+                  <select
+                    value={aiBankForm.curriculum_standard}
+                    onChange={(e) => setAiBankForm((p) => ({ ...p, curriculum_standard: e.target.value }))}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white"
+                  >
+                    {(curriculumStandards.length > 0
+                      ? curriculumStandards
+                      : [
+                          { id: 'BLENDED_GLOBAL', shortLabel: 'Blended National + Intl' },
+                          { id: 'NERDC_NATIONAL', shortLabel: 'Nigerian National (NERDC/WAEC)' },
+                          { id: 'CAMBRIDGE_INTERNATIONAL', shortLabel: 'Cambridge International' },
+                          { id: 'COMMON_CORE_US', shortLabel: 'US Common Core & SAT' },
+                        ]
+                    ).map((s: any) => (
+                      <option key={s.id} value={s.id}>
+                        {s.shortLabel || s.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Difficulty Tier</label>
+                  <select
+                    value={aiBankForm.difficulty_level}
+                    onChange={(e) => setAiBankForm((p) => ({ ...p, difficulty_level: e.target.value as any }))}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white"
+                  >
+                    <option value="FOUNDATIONAL">Foundational</option>
+                    <option value="STANDARD">Standard Exam</option>
+                    <option value="HONORS">Honors / Distinction</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Number of Questions</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={35}
+                    value={aiBankForm.question_count}
+                    onChange={(e) => setAiBankForm((p) => ({ ...p, question_count: Number(e.target.value) || 10 }))}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Topic Focus (Optional)</label>
+                  <input
+                    type="text"
+                    value={aiBankForm.topic_focus}
+                    onChange={(e) => setAiBankForm((p) => ({ ...p, topic_focus: e.target.value }))}
+                    placeholder="e.g. Fractions, Electricity"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl"
+                  />
+                </div>
+              </div>
+              <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={aiBankForm.replace_existing}
+                  onChange={(e) => setAiBankForm((p) => ({ ...p, replace_existing: e.target.checked }))}
+                />
+                <span>Replace existing questions instead of appending</span>
+              </label>
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setAiBankModalOpen(false)}
+                  className="px-4 py-2 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={aiGenerating}
+                  className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>{aiGenerating ? 'Generating Questions...' : 'Generate Standard Questions'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+
         {/* EDIT EXAM MODAL (also reused from directory) */}
         {examModalOpen && renderExamModal()}
       </div>
@@ -1520,6 +1881,43 @@ export const SchoolCBTManagerView: React.FC<SchoolCBTManagerViewProps> = ({ isAd
               />
             </div>
 
+            <div className="sm:col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-100">
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Linked Term Result / Report Card</label>
+                <select
+                  value={examForm.linked_examination_id}
+                  onChange={(e) =>
+                    setExamForm((prev) => ({
+                      ...prev,
+                      linked_examination_id: e.target.value,
+                      sync_score_target: e.target.value ? (prev.sync_score_target === 'NONE' ? 'EXAM' : prev.sync_score_target) : 'NONE',
+                    }))
+                  }
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white"
+                >
+                  <option value="">Not linked (Manual sync later)</option>
+                  {reportExams.map((ex) => (
+                    <option key={ex.id} value={ex.id}>
+                      {ex.title} {ex.class_name ? `(${ex.class_name})` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Result Score Column</label>
+                <select
+                  value={examForm.sync_score_target}
+                  disabled={!examForm.linked_examination_id}
+                  onChange={(e) => setExamForm((prev) => ({ ...prev, sync_score_target: e.target.value as any }))}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white disabled:bg-slate-50"
+                >
+                  <option value="EXAM">Exam Score Column</option>
+                  <option value="CA">Continuous Assessment (CA)</option>
+                  <option value="NONE">Do Not Auto-Sync</option>
+                </select>
+              </div>
+            </div>
+
             <div className="sm:col-span-2 flex flex-wrap gap-4 pt-1">
               <label className="inline-flex items-center gap-2 font-semibold text-slate-700 cursor-pointer">
                 <input
@@ -1544,6 +1942,23 @@ export const SchoolCBTManagerView: React.FC<SchoolCBTManagerViewProps> = ({ isAd
                   onChange={(e) => setExamForm((prev) => ({ ...prev, show_correct_answers: e.target.checked }))}
                 />
                 <span>Allow post-submission answer review</span>
+              </label>
+              <label className="inline-flex items-center gap-2 font-semibold text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={examForm.rewards_enabled}
+                  onChange={(e) => setExamForm((prev) => ({ ...prev, rewards_enabled: e.target.checked }))}
+                />
+                <span>Award XP, Merit Badges &amp; Certificates</span>
+              </label>
+              <label className="inline-flex items-center gap-2 font-semibold text-emerald-800 cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={!examForm.linked_examination_id}
+                  checked={examForm.auto_sync_to_results && Boolean(examForm.linked_examination_id)}
+                  onChange={(e) => setExamForm((prev) => ({ ...prev, auto_sync_to_results: e.target.checked }))}
+                />
+                <span>Auto-reflect student CBT scores in official results on submit</span>
               </label>
             </div>
           </div>
@@ -1570,29 +1985,68 @@ export const SchoolCBTManagerView: React.FC<SchoolCBTManagerViewProps> = ({ isAd
   }
 
   // ============================================================================
-  // RENDER: CBT EXAMINATIONS DIRECTORY
+  // RENDER: CBT EXAMINATIONS DIRECTORY + HONOR ROLL & REWARDS
   // ============================================================================
+  const activeWizardStage = educationStages.find((s) => s.id === aiWizard.education_stage);
+
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div className="space-y-1">
-          <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
-            <MonitorCheck className="w-5 h-5 text-emerald-600 shrink-0" />
-            <span>Computer-Based Testing (CBT) Examination Centre</span>
-          </h2>
-          <p className="text-xs text-slate-600 max-w-2xl">
-            Create timed CBT exams across Nursery, Primary, JSS, SSS, or school-wide classes. Import WAEC/JAMB questions in seconds, monitor live submissions, and sync scores directly into End-of-Term Report Cards.
-          </p>
+      <div className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
+              <MonitorCheck className="w-5 h-5 text-emerald-600 shrink-0" />
+              <span>Automated School CBT &amp; Rewards Centre</span>
+            </h2>
+            <p className="text-xs text-slate-600 max-w-2xl">
+              Auto-generate national and international standard CBT exams from Lower Primary (Ages 5–8) to Senior Secondary (Ages 14–18), reward top scholars automatically, and reflect scores straight into official term results — with full admin override at every step.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={openAiWizardModal}
+              className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            >
+              <Sparkles className="w-4 h-4" />
+              <span>1-Click AI Standard CBT</span>
+            </button>
+            <button
+              type="button"
+              onClick={openCreateExamModal}
+              className="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Manual Exam</span>
+            </button>
+          </div>
         </div>
-        <button
-          type="button"
-          onClick={openCreateExamModal}
-          className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0 self-start lg:self-auto"
-        >
-          <Plus className="w-4 h-4" />
-          <span>Create CBT Exam</span>
-        </button>
+
+        <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-slate-100">
+          <button
+            type="button"
+            onClick={() => setDirectoryTab('exams')}
+            className={`px-4 py-2 rounded-xl text-xs font-bold cursor-pointer transition whitespace-nowrap ${
+              directoryTab === 'exams' ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+            }`}
+          >
+            CBT Examinations ({exams.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setDirectoryTab('rewards');
+              loadLeaderboard(leaderboardClassFilter);
+            }}
+            className={`px-4 py-2 rounded-xl text-xs font-bold cursor-pointer transition inline-flex items-center gap-1.5 whitespace-nowrap ${
+              directoryTab === 'rewards' ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+            }`}
+          >
+            <Trophy className="w-3.5 h-3.5" />
+            <span>Honor Roll &amp; Student Rewards ({leaderboard.length})</span>
+          </button>
+        </div>
       </div>
 
       {feedback && (
@@ -1613,162 +2067,636 @@ export const SchoolCBTManagerView: React.FC<SchoolCBTManagerViewProps> = ({ isAd
         </div>
       )}
 
-      {/* Filter Bar */}
-      <div className="bg-white rounded-2xl border border-slate-200 p-4 flex flex-col md:flex-row items-stretch md:items-center gap-3 text-xs">
-        <div className="relative flex-1">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search by exam title, subject, or class..."
-            className="w-full pl-9 pr-3 py-2 border border-slate-300 rounded-xl"
-          />
-        </div>
-        <select
-          value={filterClassId}
-          onChange={(e) => setFilterClassId(e.target.value)}
-          className="px-3 py-2 border border-slate-300 rounded-xl bg-white"
-        >
-          <option value="ALL">All Classes Filter</option>
-          <option value="SCHOOL_WIDE">School-Wide (All Classes)</option>
-          {classes.map((c) => (
-            <option key={c.id} value={c.id}>
-              {c.name}
-            </option>
-          ))}
-        </select>
-        <select
-          value={filterStatus}
-          onChange={(e) => setFilterStatus(e.target.value)}
-          className="px-3 py-2 border border-slate-300 rounded-xl bg-white"
-        >
-          <option value="ALL">All Statuses</option>
-          <option value="DRAFT">Draft</option>
-          <option value="PUBLISHED">Published (Live)</option>
-          <option value="CLOSED">Closed</option>
-        </select>
-      </div>
-
-      {/* Exams Grid */}
-      {loading ? (
-        <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center text-xs text-slate-500">
-          Loading CBT examinations...
-        </div>
-      ) : filteredExams.length === 0 ? (
-        <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center space-y-3">
-          <MonitorCheck className="w-10 h-10 text-slate-300 mx-auto" />
-          <h3 className="text-sm font-bold text-slate-900">No CBT Examinations Found</h3>
-          <p className="text-xs text-slate-500 max-w-md mx-auto">
-            Create your first Computer-Based Test for any class (e.g. Primary 5, JSS 1, SSS 3, or All Classes), add or bulk-import questions, and publish it for students.
-          </p>
-          <button
-            type="button"
-            onClick={openCreateExamModal}
-            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
-          >
-            Create First CBT Exam
-          </button>
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-          {filteredExams.map((exam) => (
-            <div
-              key={exam.id}
-              className="bg-white rounded-2xl border border-slate-200 p-5 flex flex-col justify-between gap-4 hover:border-slate-300 transition"
+      {/* TAB A: CBT EXAMINATIONS DIRECTORY */}
+      {directoryTab === 'exams' && (
+        <>
+          {/* Filter Bar */}
+          <div className="bg-white rounded-2xl border border-slate-200 p-4 flex flex-col md:flex-row items-stretch md:items-center gap-3 text-xs">
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search by exam title, subject, or class..."
+                className="w-full pl-9 pr-3 py-2 border border-slate-300 rounded-xl"
+              />
+            </div>
+            <select
+              value={filterClassId}
+              onChange={(e) => setFilterClassId(e.target.value)}
+              className="px-3 py-2 border border-slate-300 rounded-xl bg-white"
             >
-              <div className="space-y-2.5">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <p className="text-[11px] font-bold text-emerald-700 uppercase tracking-wide truncate">
-                      {exam.subject_name} · {exam.class_name || 'All Classes'}
-                    </p>
-                    <h3 className="text-sm font-bold text-slate-900 mt-0.5 break-words">{exam.title}</h3>
-                  </div>
-                  <span
-                    className={`text-[11px] font-bold px-2 py-0.5 rounded-md shrink-0 ${
-                      exam.status === 'PUBLISHED'
-                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                        : exam.status === 'CLOSED'
-                          ? 'bg-slate-100 text-slate-700 border border-slate-200'
-                          : 'bg-amber-50 text-amber-800 border border-amber-200'
-                    }`}
-                  >
-                    {exam.status}
-                  </span>
-                </div>
+              <option value="ALL">All Classes Filter</option>
+              <option value="SCHOOL_WIDE">School-Wide (All Classes)</option>
+              {classes.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+            <select
+              value={filterStatus}
+              onChange={(e) => setFilterStatus(e.target.value)}
+              className="px-3 py-2 border border-slate-300 rounded-xl bg-white"
+            >
+              <option value="ALL">All Statuses</option>
+              <option value="DRAFT">Draft</option>
+              <option value="PUBLISHED">Published (Live)</option>
+              <option value="CLOSED">Closed</option>
+            </select>
+          </div>
 
-                <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-100 text-[11px] tabular-nums">
-                  <div>
-                    <p className="text-slate-500">Questions</p>
-                    <p className="font-bold text-slate-900">{exam.question_count ?? 0}</p>
-                  </div>
-                  <div>
-                    <p className="text-slate-500">Duration</p>
-                    <p className="font-bold text-slate-900">{exam.duration_minutes} min</p>
-                  </div>
-                  <div>
-                    <p className="text-slate-500">Submitted</p>
-                    <p className="font-bold text-slate-900">
-                      {exam.completed_count ?? 0}
-                      {exam.avg_percentage !== null && exam.avg_percentage !== undefined ? ` (${exam.avg_percentage}%)` : ''}
-                    </p>
-                  </div>
-                </div>
-
-                {exam.access_code && (
-                  <p className="text-[11px] text-slate-600 flex items-center gap-1 font-mono">
-                    <KeyRound className="w-3 h-3 text-slate-400" />
-                    <span>PIN: {exam.access_code}</span>
-                  </p>
-                )}
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-slate-100">
+          {/* Exams Grid */}
+          {loading ? (
+            <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center text-xs text-slate-500">
+              Loading CBT examinations...
+            </div>
+          ) : filteredExams.length === 0 ? (
+            <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center space-y-3">
+              <Sparkles className="w-10 h-10 text-emerald-500 mx-auto" />
+              <h3 className="text-sm font-bold text-slate-900">Ready to Launch Automated Standard CBTs</h3>
+              <p className="text-xs text-slate-500 max-w-md mx-auto">
+                Click <strong>1-Click AI Standard CBT</strong> to automatically build age-calibrated national or international standard exams for any class from Primary 1 to SSS 3 — zero manual question typing required.
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                 <button
                   type="button"
-                  onClick={() => loadExamStudio(exam, 'questions')}
-                  className="flex-1 px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer text-center"
+                  onClick={openAiWizardModal}
+                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  Questions ({exam.question_count ?? 0})
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Auto-Generate Standard CBT</span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => loadExamStudio(exam, 'results')}
-                  className="flex-1 px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold cursor-pointer text-center"
+                  onClick={openCreateExamModal}
+                  className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold cursor-pointer"
                 >
-                  Results ({exam.completed_count ?? 0})
-                </button>
-                {exam.status !== 'PUBLISHED' ? (
-                  <button
-                    type="button"
-                    onClick={() => handleToggleExamStatus(exam, 'PUBLISHED')}
-                    className="px-3 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-bold cursor-pointer"
-                    title="Publish CBT Exam"
-                  >
-                    Publish
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => handleToggleExamStatus(exam, 'CLOSED')}
-                    className="px-3 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-800 text-xs font-bold cursor-pointer"
-                    title="Close CBT Exam"
-                  >
-                    Close
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => handleDeleteExam(exam)}
-                  className="p-2 rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
-                  title="Delete CBT exam"
-                >
-                  <Trash2 className="w-4 h-4" />
+                  Create Manually
                 </button>
               </div>
             </div>
-          ))}
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+              {filteredExams.map((exam) => (
+                <div
+                  key={exam.id}
+                  className="bg-white rounded-2xl border border-slate-200 p-5 flex flex-col justify-between gap-4 hover:border-slate-300 transition"
+                >
+                  <div className="space-y-2.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-[11px] font-bold text-emerald-700 uppercase tracking-wide truncate">
+                          {exam.subject_name} · {exam.class_name || 'All Classes'}
+                        </p>
+                        <h3 className="text-sm font-bold text-slate-900 mt-0.5 break-words">{exam.title}</h3>
+                      </div>
+                      <span
+                        className={`text-[11px] font-bold px-2 py-0.5 rounded-md shrink-0 ${
+                          exam.status === 'PUBLISHED'
+                            ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                            : exam.status === 'CLOSED'
+                              ? 'bg-slate-100 text-slate-700 border border-slate-200'
+                              : 'bg-amber-50 text-amber-800 border border-amber-200'
+                        }`}
+                      >
+                        {exam.status}
+                      </span>
+                    </div>
+
+                    <p className="text-[11px] text-slate-500">
+                      {exam.is_ai_generated ? 'AI Standard' : 'Custom Bank'}
+                      {exam.curriculum_standard ? ` · ${exam.curriculum_standard.replace(/_/g, ' ')}` : ''}
+                      {exam.target_age_range ? ` · ${exam.target_age_range}` : ''}
+                      {Number(exam.auto_sync_to_results || 0) === 1 ? ' · Auto-Syncs Results' : ''}
+                    </p>
+
+                    <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-100 text-[11px] tabular-nums">
+                      <div>
+                        <p className="text-slate-500">Questions</p>
+                        <p className="font-bold text-slate-900">{exam.question_count ?? 0}</p>
+                      </div>
+                      <div>
+                        <p className="text-slate-500">Duration</p>
+                        <p className="font-bold text-slate-900">{exam.duration_minutes} min</p>
+                      </div>
+                      <div>
+                        <p className="text-slate-500">Submitted</p>
+                        <p className="font-bold text-slate-900">
+                          {exam.completed_count ?? 0}
+                          {exam.avg_percentage !== null && exam.avg_percentage !== undefined ? ` (${exam.avg_percentage}%)` : ''}
+                        </p>
+                      </div>
+                    </div>
+
+                    {exam.access_code && (
+                      <p className="text-[11px] text-slate-600 flex items-center gap-1 font-mono">
+                        <KeyRound className="w-3 h-3 text-slate-400" />
+                        <span>PIN: {exam.access_code}</span>
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-slate-100">
+                    <button
+                      type="button"
+                      onClick={() => loadExamStudio(exam, 'questions')}
+                      className="flex-1 px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer text-center"
+                    >
+                      Questions ({exam.question_count ?? 0})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => loadExamStudio(exam, 'results')}
+                      className="flex-1 px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold cursor-pointer text-center"
+                    >
+                      Results ({exam.completed_count ?? 0})
+                    </button>
+                    {exam.status !== 'PUBLISHED' ? (
+                      <button
+                        type="button"
+                        onClick={() => handleToggleExamStatus(exam, 'PUBLISHED')}
+                        className="px-3 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-bold cursor-pointer"
+                        title="Publish CBT Exam"
+                      >
+                        Publish
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => handleToggleExamStatus(exam, 'CLOSED')}
+                        className="px-3 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-800 text-xs font-bold cursor-pointer"
+                        title="Close CBT Exam"
+                      >
+                        Close
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteExam(exam)}
+                      className="p-2 rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
+                      title="Delete CBT exam"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+
+      {/* TAB B: SCHOOL CBT HONOR ROLL & ADMIN BONUS MERIT REWARDS */}
+      {directoryTab === 'rewards' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          {/* Honor Roll Leaderboard */}
+          <div className="lg:col-span-8 bg-white rounded-2xl border border-slate-200 overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                  <Trophy className="w-4 h-4 text-amber-500" />
+                  <span>School CBT Honor Roll &amp; Merit Leaderboard</span>
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Students earn XP, Stars, Merit Tiers, and Certificates automatically after every CBT submission.
+                </p>
+              </div>
+              <select
+                value={leaderboardClassFilter}
+                onChange={(e) => loadLeaderboard(e.target.value)}
+                className="px-3 py-1.5 border border-slate-300 rounded-xl bg-white text-xs"
+              >
+                <option value="ALL">All Classes</option>
+                {classes.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {leaderboard.length === 0 ? (
+              <div className="p-10 text-center space-y-2 text-xs text-slate-500">
+                <Award className="w-9 h-9 text-slate-300 mx-auto" />
+                <p className="font-bold text-slate-800">No CBT Rewards Recorded Yet</p>
+                <p>Once students complete CBT exams or receive bonus merit awards, their rankings appear here.</p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs tabular-nums">
+                  <thead className="bg-slate-50 text-slate-500 uppercase text-[11px] border-b border-slate-200">
+                    <tr>
+                      <th className="py-3 px-4">Rank</th>
+                      <th className="py-3 px-3">Student</th>
+                      <th className="py-3 px-3">Class</th>
+                      <th className="py-3 px-3">Scholar Title</th>
+                      <th className="py-3 px-3 text-right">XP</th>
+                      <th className="py-3 px-3 text-right">Stars</th>
+                      <th className="py-3 px-4 text-right">Avg %</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {leaderboard.map((entry) => (
+                      <tr key={entry.student_id} className="hover:bg-slate-50/70">
+                        <td className="py-3 px-4 font-black text-slate-900">#{entry.rank}</td>
+                        <td className="py-3 px-3 font-bold text-slate-900">{entry.student_name}</td>
+                        <td className="py-3 px-3 text-slate-600">{entry.class_name}</td>
+                        <td className="py-3 px-3 font-semibold text-emerald-700">{entry.scholar_title}</td>
+                        <td className="py-3 px-3 text-right font-black text-slate-900">{entry.total_xp} XP</td>
+                        <td className="py-3 px-3 text-right font-semibold text-amber-600">{entry.total_stars} ★</td>
+                        <td className="py-3 px-4 text-right font-bold text-slate-700">
+                          {entry.avg_percentage !== null ? `${entry.avg_percentage}%` : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* Admin & Teacher Bonus Merit Award Panel */}
+          <form
+            onSubmit={handleAwardBonusMerit}
+            className="lg:col-span-4 bg-white rounded-2xl border border-slate-200 p-5 space-y-4 text-xs"
+          >
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                <Award className="w-4 h-4 text-emerald-600" />
+                <span>Grant Bonus Merit Badge</span>
+              </h3>
+              <p className="text-slate-500 mt-0.5">
+                Recognize outstanding effort, improvement, or distinction with an official school merit award.
+              </p>
+            </div>
+
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">Select Student *</label>
+              <select
+                required
+                value={awardForm.student_id}
+                onChange={(e) => setAwardForm((p) => ({ ...p, student_id: e.target.value }))}
+                className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white"
+              >
+                <option value="">Choose student...</option>
+                {students.map((st) => (
+                  <option key={st.id} value={st.id}>
+                    {st.full_name} {st.class_name ? `(${st.class_name})` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">Merit Badge Title *</label>
+              <input
+                type="text"
+                required
+                value={awardForm.badge_title}
+                onChange={(e) => setAwardForm((p) => ({ ...p, badge_title: e.target.value }))}
+                placeholder="e.g. Principal's STEM Distinction Medal"
+                className="w-full px-3 py-2 border border-slate-300 rounded-xl"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Bonus XP</label>
+                <input
+                  type="number"
+                  min={10}
+                  max={500}
+                  value={awardForm.xp_points}
+                  onChange={(e) => setAwardForm((p) => ({ ...p, xp_points: Number(e.target.value) || 50 }))}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Stars (1–5)</label>
+                <select
+                  value={awardForm.stars}
+                  onChange={(e) => setAwardForm((p) => ({ ...p, stars: Number(e.target.value) || 3 }))}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white"
+                >
+                  {[5, 4, 3, 2, 1].map((n) => (
+                    <option key={n} value={n}>
+                      {n} Star{n === 1 ? '' : 's'}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">Commendation Note (Optional)</label>
+              <textarea
+                rows={2}
+                value={awardForm.notes}
+                onChange={(e) => setAwardForm((p) => ({ ...p, notes: e.target.value }))}
+                placeholder="Reason for awarding this merit badge..."
+                className="w-full px-3 py-2 border border-slate-300 rounded-xl"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={awardingMerit || !awardForm.student_id}
+              className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <Star className="w-4 h-4" />
+              <span>{awardingMerit ? 'Awarding...' : 'Award Merit Badge & XP'}</span>
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* 1-CLICK AI CURRICULUM-STANDARD CBT WIZARD MODAL */}
+      {aiWizardOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleAutoGenerateExam}
+            className="bg-white rounded-2xl border border-slate-200 w-full max-w-2xl max-h-[92vh] overflow-y-auto p-6 space-y-5"
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-emerald-600" />
+                  <span>1-Click AI Standard CBT Generator</span>
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  No manual question setting needed. Pick a class, subject, and national/international standard — BursarIQ builds, grades, rewards, and syncs to results automatically.
+                </p>
+              </div>
+              <button type="button" onClick={() => setAiWizardOpen(false)} className="cursor-pointer text-slate-500">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-xs">
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">School Class *</label>
+                <select
+                  value={aiWizard.class_id}
+                  onChange={(e) => {
+                    const cid = e.target.value;
+                    const hint = classStageHints.find((h) => h.class_id === cid);
+                    const stage = hint?.stage || aiWizard.education_stage;
+                    const spec = educationStages.find((s) => s.id === stage);
+                    setAiWizard((prev) => ({
+                      ...prev,
+                      class_id: cid,
+                      education_stage: stage,
+                      target_age_range: hint?.ageRange || spec?.ageRange || prev.target_age_range,
+                      question_count: spec?.recommendedQuestions || prev.question_count,
+                      duration_minutes: spec?.recommendedDurationMinutes || prev.duration_minutes,
+                    }));
+                  }}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white"
+                >
+                  <option value="ALL">All Classes (School-Wide)</option>
+                  {classes.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name} {c.level ? `(${c.level})` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Education Stage &amp; Age Calibration *</label>
+                <select
+                  value={aiWizard.education_stage}
+                  onChange={(e) => {
+                    const stageId = e.target.value;
+                    const spec = educationStages.find((s) => s.id === stageId);
+                    setAiWizard((prev) => ({
+                      ...prev,
+                      education_stage: stageId,
+                      target_age_range: spec?.ageRange || prev.target_age_range,
+                      question_count: spec?.recommendedQuestions || prev.question_count,
+                      duration_minutes: spec?.recommendedDurationMinutes || prev.duration_minutes,
+                    }));
+                  }}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white"
+                >
+                  {(educationStages.length > 0
+                    ? educationStages
+                    : [
+                        { id: 'LOWER_PRIMARY', label: 'Lower Primary School', ageRange: 'Ages 5–8' },
+                        { id: 'UPPER_PRIMARY', label: 'Upper Primary School', ageRange: 'Ages 9–11' },
+                        { id: 'JUNIOR_SECONDARY', label: 'Junior Secondary School', ageRange: 'Ages 11–14' },
+                        { id: 'SENIOR_SECONDARY', label: 'Senior Secondary School', ageRange: 'Ages 14–18' },
+                      ]
+                  ).map((st: any) => (
+                    <option key={st.id} value={st.id}>
+                      {st.label} ({st.ageRange})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Subject *</label>
+                {subjects.length > 0 && (
+                  <select
+                    value={aiWizard.subject_id}
+                    onChange={(e) => {
+                      const sid = e.target.value;
+                      const found = subjects.find((s) => s.id === sid);
+                      setAiWizard((prev) => ({
+                        ...prev,
+                        subject_id: sid,
+                        subject_name: found ? found.name : prev.subject_name,
+                      }));
+                    }}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white mb-1.5"
+                  >
+                    <option value="">Choose from School Subject Catalog or type below...</option>
+                    {subjects.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name} ({s.code})
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <input
+                  type="text"
+                  required
+                  list="cbt-stage-subjects"
+                  value={aiWizard.subject_name}
+                  onChange={(e) => setAiWizard((prev) => ({ ...prev, subject_name: e.target.value }))}
+                  placeholder="e.g. Mathematics, Basic Science, English Language"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl"
+                />
+                <datalist id="cbt-stage-subjects">
+                  {(activeWizardStage?.subjects || []).map((subj) => (
+                    <option key={subj} value={subj} />
+                  ))}
+                </datalist>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">National / International Standard *</label>
+                <select
+                  value={aiWizard.curriculum_standard}
+                  onChange={(e) => setAiWizard((prev) => ({ ...prev, curriculum_standard: e.target.value }))}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white"
+                >
+                  {(curriculumStandards.length > 0
+                    ? curriculumStandards
+                    : [
+                        { id: 'BLENDED_GLOBAL', label: 'National + International Excellence (Recommended)' },
+                        { id: 'NERDC_NATIONAL', label: 'Nigerian National (NERDC / WAEC / NECO / BECE)' },
+                        { id: 'CAMBRIDGE_INTERNATIONAL', label: 'Cambridge International (Primary / IGCSE)' },
+                        { id: 'COMMON_CORE_US', label: 'US Common Core & NGSS / SAT' },
+                      ]
+                  ).map((std: any) => (
+                    <option key={std.id} value={std.id}>
+                      {std.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Difficulty Rigor</label>
+                <select
+                  value={aiWizard.difficulty_level}
+                  onChange={(e) => setAiWizard((prev) => ({ ...prev, difficulty_level: e.target.value as any }))}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white"
+                >
+                  <option value="FOUNDATIONAL">Foundational (Confidence Builder)</option>
+                  <option value="STANDARD">Standard Exam Grade</option>
+                  <option value="HONORS">Honors / Olympiad / Distinction</option>
+                </select>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Questions</label>
+                  <input
+                    type="number"
+                    min={5}
+                    max={40}
+                    value={aiWizard.question_count}
+                    onChange={(e) => setAiWizard((prev) => ({ ...prev, question_count: Number(e.target.value) || 15 }))}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Duration (Min)</label>
+                  <input
+                    type="number"
+                    min={5}
+                    max={180}
+                    value={aiWizard.duration_minutes}
+                    onChange={(e) => setAiWizard((prev) => ({ ...prev, duration_minutes: Number(e.target.value) || 25 }))}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl tabular-nums"
+                  />
+                </div>
+              </div>
+
+              <div className="sm:col-span-2">
+                <label className="block font-semibold text-slate-700 mb-1">Optional Topic Focus (Leave blank for full syllabus coverage)</label>
+                <input
+                  type="text"
+                  value={aiWizard.topic_focus}
+                  onChange={(e) => setAiWizard((prev) => ({ ...prev, topic_focus: e.target.value }))}
+                  placeholder="e.g. Fractions & Word Problems, Living Things, Photosynthesis, Quadratic Equations"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl"
+                />
+              </div>
+
+              {/* Automatic Report Card / Result Integration */}
+              <div className="sm:col-span-2 p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                <p className="font-bold text-slate-900">Automatic School Results Reflection &amp; Rewards</p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">Reflect Scores Into Term Examination</label>
+                    <select
+                      value={aiWizard.linked_examination_id}
+                      onChange={(e) =>
+                        setAiWizard((prev) => ({
+                          ...prev,
+                          linked_examination_id: e.target.value,
+                          sync_score_target: e.target.value ? (prev.sync_score_target === 'NONE' ? 'EXAM' : prev.sync_score_target) : 'NONE',
+                          auto_sync_to_results: Boolean(e.target.value),
+                        }))
+                      }
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white"
+                    >
+                      <option value="">Do not link to Report Card yet</option>
+                      {reportExams.map((ex) => (
+                        <option key={ex.id} value={ex.id}>
+                          {ex.title} {ex.class_name ? `(${ex.class_name})` : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">Target Result Column</label>
+                    <select
+                      disabled={!aiWizard.linked_examination_id}
+                      value={aiWizard.sync_score_target}
+                      onChange={(e) => setAiWizard((prev) => ({ ...prev, sync_score_target: e.target.value as any }))}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white disabled:bg-slate-100"
+                    >
+                      <option value="EXAM">Exam Score Column</option>
+                      <option value="CA">Continuous Assessment (CA)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-4 pt-1">
+                  <label className="inline-flex items-center gap-2 font-semibold text-emerald-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      disabled={!aiWizard.linked_examination_id}
+                      checked={aiWizard.auto_sync_to_results && Boolean(aiWizard.linked_examination_id)}
+                      onChange={(e) => setAiWizard((prev) => ({ ...prev, auto_sync_to_results: e.target.checked }))}
+                    />
+                    <span>Auto-sync scores into student results upon submission</span>
+                  </label>
+                  <label className="inline-flex items-center gap-2 font-semibold text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={aiWizard.rewards_enabled}
+                      onChange={(e) => setAiWizard((prev) => ({ ...prev, rewards_enabled: e.target.checked }))}
+                    />
+                    <span>Award XP, Merit Badges &amp; Certificates</span>
+                  </label>
+                  <label className="inline-flex items-center gap-2 font-semibold text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={aiWizard.publish_immediately}
+                      onChange={(e) => setAiWizard((prev) => ({ ...prev, publish_immediately: e.target.checked }))}
+                    />
+                    <span>Publish immediately (students can sit right away)</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setAiWizardOpen(false)}
+                className="px-4 py-2 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={aiGenerating}
+                className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <Sparkles className="w-4 h-4" />
+                <span>{aiGenerating ? 'Generating Standard CBT...' : `Generate ${aiWizard.question_count} Standard Questions & Create`}</span>
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

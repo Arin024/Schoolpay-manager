@@ -46,6 +46,7 @@ import { publicPortalRouter, normalizePhoneDigits } from './publicPortalRoutes.t
 import { publicWebsiteRouter, schoolWebsiteRouter } from './schoolWebsiteRoutes.ts';
 import { staffWorkspaceRouter } from './staffWorkspaceRoutes.ts';
 import { cbtRouter } from './cbtRoutes.ts';
+import { openCbtRouter } from './openCbtRoutes.ts';
 import { progressionRouter } from './progressionRoutes.ts';
 import { courseAndBacklogRouter } from './courseAndBacklogRoutes.ts';
 import {
@@ -163,6 +164,10 @@ apiRouter.use('/v1/staff-workspace', staffWorkspaceRouter);
 
 // Mount Computer-Based Testing (CBT) Examination Engine (Admin, Staff, Student, Parent)
 apiRouter.use('/v1/cbt', cbtRouter);
+
+// Mount Standalone Open Public CBT Assessment Hub (No School Login — Monetized via Bachs.io)
+apiRouter.use('/v1/open-cbt', openCbtRouter);
+apiRouter.use('/open-cbt', openCbtRouter);
 
 // Public Webhook receiver for payment gateways (Bachs, Paystack, Flutterwave, Sandbox)
 apiRouter.post('/v1/webhooks/payments/:provider', handlePaymentWebhook);

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Building2, Shield, LogOut, ChevronDown, UserCheck, ShieldAlert, Sparkles, KeyRound } from 'lucide-react';
+import { Building2, Shield, LogOut, ChevronDown, UserCheck, ShieldAlert, Sparkles, KeyRound, MonitorCheck } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext.js';
 import { SchoolStatusBadge, RoleBadge } from './StatusBadge.js';
 import { PWAInstallButton } from './PWAInstallButton.js';
@@ -171,7 +171,19 @@ export const Header: React.FC<HeaderProps> = ({
                 </button>
               </>
             ) : !hideRegisterSchool ? (
-              <div className="flex items-center gap-2 sm:gap-3">
+              <div className="flex items-center gap-2 sm:gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setActiveView('open-cbt')}
+                  className={`px-3 sm:px-3.5 py-1.5 sm:py-2 rounded-xl text-xs font-bold border transition cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                    activeView === 'open-cbt'
+                      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50'
+                      : 'bg-slate-800 hover:bg-slate-700 text-slate-100 border-slate-700'
+                  }`}
+                >
+                  <MonitorCheck className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Open CBT</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => {

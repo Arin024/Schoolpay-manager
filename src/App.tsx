@@ -55,6 +55,7 @@ const SchoolAnnouncementsView = lazyNamed(() => import('./components/performance
 const SchoolWebsiteManagerView = lazyNamed(() => import('./components/school/SchoolWebsiteManagerView.js'), 'SchoolWebsiteManagerView');
 const AdminStaffDeskView = lazyNamed(() => import('./components/school/AdminStaffDeskView.js'), 'AdminStaffDeskView');
 const SchoolCBTManagerView = lazyNamed(() => import('./components/cbt/SchoolCBTManagerView.js'), 'SchoolCBTManagerView');
+const OpenPublicCBTHub = lazyNamed(() => import('./components/cbt/OpenPublicCBTHub.js'), 'OpenPublicCBTHub');
 
 const ViewLoadingFallback: React.FC = () => (
   <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-8 flex flex-col items-center justify-center gap-3 min-h-[220px]">
@@ -96,7 +97,7 @@ import {
 import { SchoolStatusBadge } from './components/common/StatusBadge.js';
 import { resolveInstitutionProfile } from './utils/institutionMode.js';
 
-type AppView = 'school' | 'superadmin' | 'login' | 'register' | 'thank-you' | 'privacy' | 'terms' | '404';
+type AppView = 'school' | 'superadmin' | 'login' | 'register' | 'open-cbt' | 'thank-you' | 'privacy' | 'terms' | '404';
 type SchoolTab =
   | 'overview'
   | 'performance'
@@ -194,6 +195,20 @@ function parsePortalSlugFromLocation(): string | null {
   }
 }
 
+function isOpenCbtLocation(): boolean {
+  try {
+    const rawHash = window.location.hash.replace(/^#\/?/, '').toLowerCase();
+    if (rawHash === 'open-cbt' || rawHash.startsWith('open-cbt/')) return true;
+    const path = window.location.pathname.toLowerCase();
+    if (path === '/open-cbt' || path.startsWith('/open-cbt/')) return true;
+    const params = new URLSearchParams(window.location.search);
+    if (params.has('open_cbt_ref') || params.has('open_cbt_status')) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 const AppContent: React.FC = () => {
   const {
     user,
@@ -284,6 +299,12 @@ const AppContent: React.FC = () => {
         updateSeo({
           title: 'Register Your School – 30-Day Free Trial | BursarIQ',
           description: 'Launch your dedicated Nigerian school platform with role-based portals, termly & annual report cards, attendance, and reconciled bursary.',
+        });
+        break;
+      case 'open-cbt':
+        updateSeo({
+          title: 'Open Public CBT Hub – National & International Standard Exams | BursarIQ',
+          description: 'Write age-calibrated national (NERDC/WAEC/NECO/BECE) and international (Cambridge/US Common Core) CBT exams from Lower Primary to Senior Secondary with no school login required.',
         });
         break;
       case 'thank-you':
@@ -479,6 +500,9 @@ const AppContent: React.FC = () => {
       } else if (hash === 'register') {
         setActiveView('register');
         updatePageSeo('register', 'overview');
+      } else if (hash === 'open-cbt' || hash.startsWith('open-cbt/') || isOpenCbtLocation()) {
+        setActiveView('open-cbt');
+        updatePageSeo('open-cbt', 'overview');
       } else if (hash === 'thank-you') {
         setActiveView('thank-you');
         updatePageSeo('thank-you', 'overview');
@@ -519,7 +543,9 @@ const AppContent: React.FC = () => {
     let initialView: AppView = user ? defaultAuthView : 'login';
     let initialTab: SchoolTab = 'overview';
 
-    if (hash === 'register') {
+    if (isOpenCbtLocation() || hash === 'open-cbt' || hash.startsWith('open-cbt/')) {
+      initialView = 'open-cbt';
+    } else if (hash === 'register') {
       initialView = user ? defaultAuthView : 'register';
     } else if (hash === 'login') {
       initialView = user ? defaultAuthView : 'login';
@@ -551,6 +577,13 @@ const AppContent: React.FC = () => {
     if (previewWebsiteSlug || parseSitePathSlugFromLocation()) {
       updatePageSeo(initialView, initialTab, activeSchool?.name);
       analytics.trackPageView(initialView, window.location.pathname);
+      return;
+    }
+
+    // Preserve Open Public CBT URL & Bachs.io return query params (?open_cbt_ref=...&open_cbt_status=...)
+    if (initialView === 'open-cbt') {
+      updatePageSeo('open-cbt', initialTab, activeSchool?.name);
+      analytics.trackPageView('open-cbt', '#open-cbt');
       return;
     }
 
@@ -631,7 +664,13 @@ const AppContent: React.FC = () => {
       <main className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 lg:px-8 py-4 sm:py-8 min-w-0">
         <Suspense fallback={<ViewLoadingFallback />}>
         {/* VIEW ROUTER */}
-        {activeView === 'privacy' ? (
+        {activeView === 'open-cbt' ? (
+          <OpenPublicCBTHub
+            onBackToSchoolPortal={() =>
+              navigateTo(user ? (isSuperAdmin && !activeSchool ? 'superadmin' : 'school') : 'login')
+            }
+          />
+        ) : activeView === 'privacy' ? (
           <PrivacyPolicyView onBack={() => navigateTo(user ? 'school' : 'login')} />
         ) : activeView === 'terms' ? (
           <TermsAndConditionsView onBack={() => navigateTo(user ? 'school' : 'login')} />
@@ -712,10 +751,21 @@ const AppContent: React.FC = () => {
                     analytics.trackCtaClick('Hero Register Free', 'hero_above_fold');
                     navigateTo('register');
                   }}
-                  className="px-6 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-xs sm:text-sm shadow-lg shadow-emerald-950/20 transition cursor-pointer flex items-center gap-2"
+                  className="px-6 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-xs sm:text-sm shadow-lg shadow-emerald-950/20 transition cursor-pointer flex items-center gap-2 whitespace-nowrap shrink-0"
                 >
                   <span>Register School / Institution (30-Day Free Trial)</span>
                   <ArrowRight className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    analytics.trackCtaClick('Hero Open Public CBT', 'hero_above_fold');
+                    navigateTo('open-cbt');
+                  }}
+                  className="px-5 py-3 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs sm:text-sm shadow-md transition cursor-pointer flex items-center gap-2 whitespace-nowrap shrink-0"
+                >
+                  <MonitorCheck className="w-4 h-4 text-emerald-400" />
+                  <span>Write Open CBT (No School Login)</span>
                 </button>
               </div>
 

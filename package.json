@@ -13,7 +13,7 @@
   },
   "dependencies": {
     "@google-cloud/storage": "^8.4.0",
-    "@google/genai": "^2.4.0",
+    "@google/genai": "^3.6.1",
     "@tailwindcss/vite": "^4.3.3",
     "@types/compression": "^1.8.1",
     "@types/pg": "^8.23.1",

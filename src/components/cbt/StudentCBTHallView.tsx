@@ -11,8 +11,11 @@ import {
   KeyRound,
   MonitorCheck,
   PlayCircle,
+  Printer,
   Send,
   ShieldAlert,
+  Star,
+  Trophy,
   X,
 } from 'lucide-react';
 import { api } from '../../services/api.js';
@@ -22,6 +25,8 @@ import {
   CbtReviewItem,
   CbtStudentExamItem,
   CbtStudentHistoryItem,
+  CbtStudentRewardsResponse,
+  CbtTopicMasteryEntry,
 } from '../../types/index.js';
 
 function formatCountdown(totalSeconds: number): string {
@@ -39,8 +44,10 @@ export const StudentCBTHallView: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [exams, setExams] = useState<CbtStudentExamItem[]>([]);
   const [history, setHistory] = useState<CbtStudentHistoryItem[]>([]);
+  const [rewardsData, setRewardsData] = useState<CbtStudentRewardsResponse | null>(null);
   const [studentMeta, setStudentMeta] = useState<{ full_name: string; class_name?: string | null; admission_number?: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [showCertificate, setShowCertificate] = useState(false);
 
   // Access PIN modal when starting a PIN-protected exam
   const [pinExam, setPinExam] = useState<CbtStudentExamItem | null>(null);
@@ -87,10 +94,14 @@ export const StudentCBTHallView: React.FC = () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await api.getStudentCbtExams();
+      const [res, rwRes] = await Promise.all([
+        api.getStudentCbtExams(),
+        api.getStudentCbtRewards().catch(() => null),
+      ]);
       setExams(res.exams || []);
       setHistory(res.history || []);
       setStudentMeta(res.student || null);
+      if (rwRes) setRewardsData(rwRes);
     } catch (err: any) {
       setError(err?.message || 'Unable to load CBT exams for your class.');
     } finally {
@@ -635,9 +646,13 @@ export const StudentCBTHallView: React.FC = () => {
   }
 
   // ============================================================================
-  // 2. POST-SUBMISSION RESULT & ANSWER REVIEW SCREEN
+  // 2. POST-SUBMISSION RESULT, MERIT REWARD, TOPIC MASTERY & CERTIFICATE
   // ============================================================================
   if (completedResult) {
+    const att = completedResult.attempt || {};
+    const topicBreakdown: CbtTopicMasteryEntry[] = Array.isArray(att.topic_breakdown) ? att.topic_breakdown : [];
+    const starsCount = Number(att.reward_stars || 0);
+
     return (
       <div className="space-y-6">
         <div className="bg-white rounded-2xl border border-slate-200 p-6 sm:p-8 space-y-5">
@@ -646,13 +661,28 @@ export const StudentCBTHallView: React.FC = () => {
               <p className="text-xs font-bold text-emerald-700 uppercase">{completedResult.subjectName}</p>
               <h2 className="text-xl font-bold text-slate-900 mt-0.5">{completedResult.examTitle}</h2>
             </div>
-            <button
-              type="button"
-              onClick={() => setCompletedResult(null)}
-              className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer"
-            >
-              Back to CBT Exam Hall
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {!completedResult.result_withheld && att.certificate_code && (
+                <button
+                  type="button"
+                  onClick={() => setShowCertificate((v) => !v)}
+                  className="px-4 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Award className="w-3.5 h-3.5" />
+                  <span>{showCertificate ? 'Hide Certificate' : 'Achievement Certificate'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setShowCertificate(false);
+                  setCompletedResult(null);
+                }}
+                className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer"
+              >
+                Back to CBT Exam Hall
+              </button>
+            </div>
           </div>
 
           {completedResult.result_withheld ? (
@@ -663,38 +693,140 @@ export const StudentCBTHallView: React.FC = () => {
               </p>
             </div>
           ) : (
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 tabular-nums">
-              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
-                <p className="text-xs text-slate-500">Score Obtained</p>
-                <p className="text-2xl font-black text-slate-900 mt-1">
-                  {completedResult.attempt?.score_obtained} / {completedResult.attempt?.max_score}
-                </p>
+            <>
+              {/* Merit Reward Banner */}
+              {att.reward_badge_label && (
+                <div className="p-5 rounded-2xl bg-slate-900 text-white flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="space-y-1">
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-400">
+                      Merit Reward Unlocked
+                    </p>
+                    <h3 className="text-lg font-extrabold text-white flex items-center gap-2">
+                      <Trophy className="w-5 h-5 text-amber-400 shrink-0" />
+                      <span>{att.reward_badge_label}</span>
+                    </h3>
+                    {att.reward_encouragement && (
+                      <p className="text-xs text-slate-300">{att.reward_encouragement}</p>
+                    )}
+                  </div>
+                  <div className="text-left sm:text-right shrink-0 tabular-nums">
+                    <p className="text-2xl font-black text-emerald-400">+{att.xp_earned || 0} XP</p>
+                    <p className="text-amber-400 text-sm tracking-widest">
+                      {'★'.repeat(Math.max(1, Math.min(5, starsCount)))}
+                      <span className="text-slate-600">{'★'.repeat(Math.max(0, 5 - Math.min(5, starsCount)))}</span>
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {att.synced_to_report_card && (
+                <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-semibold flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <span>Your CBT score has been automatically reflected in your official school results.</span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 tabular-nums">
+                <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
+                  <p className="text-xs text-slate-500">Score Obtained</p>
+                  <p className="text-2xl font-black text-slate-900 mt-1">
+                    {att.score_obtained} / {att.max_score}
+                  </p>
+                </div>
+                <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
+                  <p className="text-xs text-slate-500">Percentage</p>
+                  <p className="text-2xl font-black text-emerald-700 mt-1">{att.percentage}%</p>
+                </div>
+                <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
+                  <p className="text-xs text-slate-500">WAEC / Intl Band</p>
+                  <p className="text-xl font-black text-slate-900 mt-1">{att.grade || '—'}</p>
+                  {att.international_band && (
+                    <p className="text-[11px] text-slate-500 mt-0.5">{att.international_band}</p>
+                  )}
+                </div>
+                <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
+                  <p className="text-xs text-slate-500">Outcome</p>
+                  <p className={`text-xl font-black mt-1 ${att.passed ? 'text-emerald-700' : 'text-rose-700'}`}>
+                    {att.passed ? 'PASSED' : 'NEEDS REVIEW'}
+                  </p>
+                </div>
               </div>
-              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
-                <p className="text-xs text-slate-500">Percentage</p>
-                <p className="text-2xl font-black text-emerald-700 mt-1">{completedResult.attempt?.percentage}%</p>
-              </div>
-              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
-                <p className="text-xs text-slate-500">WAEC Grade</p>
-                <p className="text-2xl font-black text-slate-900 mt-1">{completedResult.attempt?.grade || '—'}</p>
-              </div>
-              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
-                <p className="text-xs text-slate-500">Outcome</p>
-                <p
-                  className={`text-xl font-black mt-1 ${
-                    completedResult.attempt?.passed ? 'text-emerald-700' : 'text-rose-700'
-                  }`}
-                >
-                  {completedResult.attempt?.passed ? 'PASSED' : 'NEEDS REVIEW'}
-                </p>
-              </div>
-            </div>
+
+              {/* Printable School CBT Achievement Certificate */}
+              {showCertificate && att.certificate_code && (
+                <div className="p-6 sm:p-8 rounded-2xl border-2 border-slate-900 bg-slate-50/70 space-y-5">
+                  <div className="flex items-start justify-between gap-4 border-b border-slate-300 pb-4">
+                    <div>
+                      <p className="text-[11px] font-bold uppercase tracking-widest text-emerald-700">
+                        School CBT Certificate of Achievement
+                      </p>
+                      <h3 className="text-2xl font-black text-slate-900 mt-1">
+                        {att.student_name || studentMeta?.full_name || 'Scholar'}
+                      </h3>
+                      <p className="text-xs text-slate-600 mt-0.5">
+                        {studentMeta?.class_name || att.class_name || 'Student'}
+                        {studentMeta?.admission_number ? ` · Admission No: ${studentMeta.admission_number}` : ''}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => window.print()}
+                      className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer print:hidden"
+                    >
+                      <Printer className="w-3.5 h-3.5" />
+                      <span>Print Certificate</span>
+                    </button>
+                  </div>
+                  <p className="text-sm text-slate-700 leading-relaxed">
+                    Has successfully completed <strong>{completedResult.examTitle}</strong> ({completedResult.subjectName}) with a score of{' '}
+                    <strong className="text-slate-900">{att.percentage}%</strong> (Grade <strong>{att.grade}</strong>
+                    {att.international_band ? ` · ${att.international_band}` : ''}) and earned the{' '}
+                    <strong className="text-emerald-800">{att.reward_badge_label || 'CBT Standard Achiever'}</strong> distinction.
+                  </p>
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-200 text-xs text-slate-500 font-mono">
+                    <span>Certificate ID: {att.certificate_code}</span>
+                    <span>Issued: {att.submitted_at ? new Date(att.submitted_at).toLocaleDateString() : new Date().toLocaleDateString()}</span>
+                  </div>
+                </div>
+              )}
+
+              {/* Topic Mastery Breakdown */}
+              {topicBreakdown.length > 0 && (
+                <div className="pt-4 border-t border-slate-100 space-y-3">
+                  <h3 className="text-sm font-bold text-slate-900">Topic Mastery Breakdown</h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                    {topicBreakdown.map((t) => (
+                      <div key={t.topic} className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-slate-900 truncate">{t.topic}</span>
+                          <span className="font-bold tabular-nums text-slate-700 shrink-0">
+                            {t.correct}/{t.total} ({t.accuracyPercent}%)
+                          </span>
+                        </div>
+                        <div className="w-full h-1.5 rounded-full bg-slate-200 overflow-hidden">
+                          <div
+                            className={`h-full rounded-full ${
+                              t.masteryLevel === 'MASTERED'
+                                ? 'bg-emerald-600'
+                                : t.masteryLevel === 'DEVELOPING'
+                                  ? 'bg-amber-500'
+                                  : 'bg-rose-500'
+                            }`}
+                            style={{ width: `${Math.min(100, Math.max(0, t.accuracyPercent))}%` }}
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </>
           )}
         </div>
 
         {completedResult.review && completedResult.review.length > 0 && (
           <div className="bg-white rounded-2xl border border-slate-200 p-6 space-y-4">
-            <h3 className="text-sm font-bold text-slate-900">Answer Sheet Review</h3>
+            <h3 className="text-sm font-bold text-slate-900">Answer Sheet &amp; Explanations</h3>
             <div className="space-y-3 text-xs">
               {completedResult.review.map((item, idx) => (
                 <div
@@ -714,6 +846,7 @@ export const StudentCBTHallView: React.FC = () => {
                   <p className="text-slate-700">
                     Your Answer: <strong>{item.selected_answer || 'Unanswered'}</strong> · Correct Answer:{' '}
                     <strong className="text-emerald-800">{item.correct_answer}</strong>
+                    {item.topic_tag ? ` · Topic: ${item.topic_tag}` : ''}
                   </p>
                   {item.explanation && (
                     <p className="text-slate-600">
@@ -734,18 +867,56 @@ export const StudentCBTHallView: React.FC = () => {
   // ============================================================================
   return (
     <div className="space-y-6">
-      <div className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div>
-          <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
-            <MonitorCheck className="w-5 h-5 text-emerald-600" />
-            <span>Student CBT Examination Hall</span>
-          </h2>
-          <p className="text-xs text-slate-600 mt-0.5">
-            {studentMeta
-              ? `Showing published CBT exams for ${studentMeta.class_name || 'your class'} and school-wide sessions.`
-              : 'Select an available CBT examination below to begin.'}
-          </p>
+      <div className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
+              <MonitorCheck className="w-5 h-5 text-emerald-600" />
+              <span>Student CBT Examination Hall</span>
+            </h2>
+            <p className="text-xs text-slate-600 mt-0.5">
+              {studentMeta
+                ? `Showing published CBT exams for ${studentMeta.class_name || 'your class'} and school-wide sessions.`
+                : 'Select an available CBT examination below to begin.'}
+            </p>
+          </div>
+          {rewardsData && (
+            <div className="flex flex-wrap items-center gap-4 text-xs tabular-nums">
+              <div>
+                <p className="text-slate-500">Scholar Standing</p>
+                <p className="font-bold text-emerald-700">{rewardsData.summary.scholar_title}</p>
+              </div>
+              <div>
+                <p className="text-slate-500">Total Merit XP</p>
+                <p className="font-black text-slate-900">{rewardsData.summary.total_xp} XP</p>
+              </div>
+              <div>
+                <p className="text-slate-500">Stars Earned</p>
+                <p className="font-black text-amber-600">{rewardsData.summary.total_stars} ★</p>
+              </div>
+              {rewardsData.summary.school_rank && (
+                <div>
+                  <p className="text-slate-500">School Rank</p>
+                  <p className="font-black text-slate-900">#{rewardsData.summary.school_rank}</p>
+                </div>
+              )}
+            </div>
+          )}
         </div>
+
+        {rewardsData && rewardsData.rewards.length > 0 && (
+          <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs">
+            <span className="font-bold text-slate-700 inline-flex items-center gap-1">
+              <Trophy className="w-3.5 h-3.5 text-amber-500" />
+              Recent Merit Badges:
+            </span>
+            {rewardsData.rewards.slice(0, 4).map((rw) => (
+              <span key={rw.id} className="text-slate-600">
+                <strong className="text-slate-900">{rw.badge_title}</strong> (+{rw.xp_points} XP)
+              </span>
+            ))}
+          </div>
+        )}
       </div>
 
       {error && (
@@ -885,13 +1056,19 @@ export const StudentCBTHallView: React.FC = () => {
                   <th className="py-3 px-3 text-right">Score</th>
                   <th className="py-3 px-3 text-right">%</th>
                   <th className="py-3 px-3">Grade</th>
+                  <th className="py-3 px-3">Merit Reward</th>
                   <th className="py-3 px-4 text-right">Review</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {history.map((h) => (
                   <tr key={h.id}>
-                    <td className="py-3 px-4 font-bold text-slate-900">{h.exam_title}</td>
+                    <td className="py-3 px-4">
+                      <p className="font-bold text-slate-900">{h.exam_title}</p>
+                      {h.synced_to_report_card && (
+                        <p className="text-[11px] font-semibold text-emerald-700">Reflected in term results</p>
+                      )}
+                    </td>
                     <td className="py-3 px-3 text-slate-600">{h.subject_name}</td>
                     <td className="py-3 px-3 text-right font-semibold text-slate-900">
                       {h.result_withheld ? 'Withheld' : `${h.score_obtained} / ${h.max_score}`}
@@ -900,6 +1077,13 @@ export const StudentCBTHallView: React.FC = () => {
                       {h.result_withheld ? '—' : `${h.percentage}%`}
                     </td>
                     <td className="py-3 px-3 font-bold text-slate-900">{h.result_withheld ? '—' : h.grade}</td>
+                    <td className="py-3 px-3 text-slate-700">
+                      {h.result_withheld
+                        ? '—'
+                        : h.reward_badge_label
+                          ? `${h.reward_badge_label} (+${h.xp_earned || 0} XP)`
+                          : '—'}
+                    </td>
                     <td className="py-3 px-4 text-right">
                       {h.can_review ? (
                         <button
