@@ -4209,6 +4209,7 @@ export const api = {
     rewards_enabled?: boolean;
     show_result_immediately?: boolean;
     show_correct_answers?: boolean;
+    access_code?: string | null;
     publish_immediately?: boolean;
     academic_session_id?: string | null;
     term_id?: string | null;
@@ -4224,7 +4225,8 @@ export const api = {
       method: 'POST',
       headers: getAuthHeaders(),
       body: JSON.stringify(payload),
-      timeoutMs: 120000,
+      timeoutMs: 90000,
+      maxRetries: 0,
     });
   },
 

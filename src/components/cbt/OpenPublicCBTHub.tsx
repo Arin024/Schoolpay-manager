@@ -24,7 +24,11 @@ import {
   X,
   AlertCircle,
   ArrowRight,
+  Calculator,
   Check,
+  Eye,
+  Strikethrough,
+  Type,
 } from 'lucide-react';
 import { api } from '../../services/api.js';
 import type {
@@ -36,6 +40,7 @@ import type {
   OpenCbtPackageSpec,
 } from '../../types/index.js';
 import openCbtHeroImg from '../../assets/images/open_cbt_assessment_hero_1796155833289.jpg';
+import { CbtCalculatorWidget } from './CbtCalculatorWidget.js';
 
 interface OpenPublicCBTHubProps {
   onBackToSchoolPortal: () => void;
@@ -99,9 +104,15 @@ export const OpenPublicCBTHub: React.FC<OpenPublicCBTHubProps> = ({ onBackToScho
   const [showSubmitConfirm, setShowSubmitConfirm] = useState(false);
   const [submittingExam, setSubmittingExam] = useState(false);
   const [examError, setExamError] = useState<string | null>(null);
+  const [calculatorOpen, setCalculatorOpen] = useState(false);
+  const [fontScale, setFontScale] = useState<'normal' | 'large' | 'xlarge'>('normal');
+  const [navFilter, setNavFilter] = useState<'all' | 'unanswered' | 'flagged'>('all');
+  const [eliminatedOptions, setEliminatedOptions] = useState<Record<string, string[]>>({});
 
   // Result & Certificate State
   const [resultPayload, setResultPayload] = useState<OpenCbtResultPayload | null>(null);
+  const [resultRevealed, setResultRevealed] = useState(false);
+  const [reviewFilter, setReviewFilter] = useState<'all' | 'wrong' | 'correct'>('all');
   const [showAllExplanations, setShowAllExplanations] = useState(true);
   const [showCertificateModal, setShowCertificateModal] = useState(false);
 
@@ -231,6 +242,9 @@ export const OpenPublicCBTHub: React.FC<OpenPublicCBTHubProps> = ({ onBackToScho
           auto_submitted: isAutoSubmitted,
         });
         setResultPayload(res);
+        setResultRevealed(false);
+        setReviewFilter('all');
+        setCalculatorOpen(false);
         setShowSubmitConfirm(false);
         setMode('result');
         window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -325,6 +339,31 @@ export const OpenPublicCBTHub: React.FC<OpenPublicCBTHubProps> = ({ onBackToScho
     [activeSession]
   );
 
+  const handleClearAnswer = useCallback(
+    (questionId: string) => {
+      if (!activeSession) return;
+      setAnswers((prev) => ({
+        ...prev,
+        [questionId]: { ...prev[questionId], selected: undefined },
+      }));
+      api
+        .saveOpenCbtAnswer(activeSession.exam.id, activeSession.session_token, {
+          question_id: questionId,
+          selected: '',
+        })
+        .catch(() => {});
+    },
+    [activeSession]
+  );
+
+  const handleToggleEliminate = useCallback((questionId: string, optionKey: string) => {
+    setEliminatedOptions((prev) => {
+      const list = prev[questionId] || [];
+      const next = list.includes(optionKey) ? list.filter((k) => k !== optionKey) : [...list, optionKey];
+      return { ...prev, [questionId]: next };
+    });
+  }, []);
+
   // Keyboard shortcuts during active exam
   useEffect(() => {
     if (mode !== 'exam' || !activeSession || showSubmitConfirm) return;
@@ -346,6 +385,9 @@ export const OpenPublicCBTHub: React.FC<OpenPublicCBTHubProps> = ({ onBackToScho
       } else if (key === 'F') {
         e.preventDefault();
         handleToggleFlag(currentQ.id);
+      } else if (key === 'C') {
+        e.preventDefault();
+        setCalculatorOpen((v) => !v);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -427,10 +469,14 @@ export const OpenPublicCBTHub: React.FC<OpenPublicCBTHubProps> = ({ onBackToScho
 
       setActiveSession(session);
       setAnswers({});
+      setEliminatedOptions({});
+      setNavFilter('all');
+      setCalculatorOpen(false);
       setCurrentIdx(0);
       setRemainingSeconds(session.remaining_seconds || session.exam.duration_minutes * 60);
       setExamError(null);
       setResultPayload(null);
+      setResultRevealed(false);
       setMode('exam');
       window.scrollTo({ top: 0, behavior: 'smooth' });
     } catch (err: any) {
@@ -518,50 +564,123 @@ export const OpenPublicCBTHub: React.FC<OpenPublicCBTHubProps> = ({ onBackToScho
     const currentQ = questions[currentIdx];
     const answeredCount = questions.filter((q) => Boolean(answers[q.id]?.selected)).length;
     const flaggedCount = questions.filter((q) => Boolean(answers[q.id]?.flagged)).length;
+    const unansweredIndices = questions
+      .map((q, idx) => (!answers[q.id]?.selected ? idx : -1))
+      .filter((i) => i >= 0);
+    const progressPct = questions.length > 0 ? Math.round((answeredCount / questions.length) * 100) : 0;
     const isLowTime = remainingSeconds <= 120;
+    const questionTextClass =
+      fontScale === 'xlarge'
+        ? 'text-xl sm:text-2xl'
+        : fontScale === 'large'
+          ? 'text-lg sm:text-xl'
+          : 'text-base sm:text-lg';
+    const optionTextClass =
+      fontScale === 'xlarge'
+        ? 'text-base sm:text-lg'
+        : fontScale === 'large'
+          ? 'text-base'
+          : 'text-sm sm:text-base';
+
+    const filteredNavItems = questions
+      .map((q, idx) => ({ q, idx }))
+      .filter(({ q }) => {
+        if (navFilter === 'unanswered') return !answers[q.id]?.selected;
+        if (navFilter === 'flagged') return Boolean(answers[q.id]?.flagged);
+        return true;
+      });
 
     return (
       <div className="space-y-5 pb-12">
         {/* Sticky Exam Control Bar */}
-        <div className="sticky top-16 z-30 bg-slate-900 text-white rounded-2xl px-4 sm:px-6 py-3.5 shadow-lg border border-slate-800 flex flex-wrap items-center justify-between gap-3">
-          <div className="min-w-0">
-            <p className="text-[11px] font-semibold uppercase tracking-wider text-emerald-400">
-              BursarIQ Open CBT · {activeSession.exam.is_free_sample ? 'Free Diagnostic' : 'Official Standard Exam'}
-            </p>
-            <h1 className="text-sm sm:text-base font-bold text-white truncate">
-              {activeSession.exam.subject_name} · {activeSession.exam.class_level}
-            </h1>
-            <p className="text-xs text-slate-400 truncate">
-              {activeSession.exam.candidate_name} · {activeSession.exam.curriculum_standard_label}
-            </p>
-          </div>
-
-          <div className="flex items-center gap-3 sm:gap-4 shrink-0">
-            <div className="hidden sm:block text-right">
-              <p className="text-[11px] text-slate-400">Answered</p>
-              <p className="text-sm font-bold text-white tabular-nums">
-                {answeredCount} / {questions.length}
+        <div className="sticky top-16 z-30 bg-slate-900 text-white rounded-2xl px-4 sm:px-6 py-3.5 shadow-lg border border-slate-800 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-emerald-400">
+                BursarIQ Open CBT · {activeSession.exam.is_free_sample ? 'Free Diagnostic' : 'Official Standard Exam'}
+              </p>
+              <h1 className="text-sm sm:text-base font-bold text-white truncate">
+                {activeSession.exam.subject_name} · {activeSession.exam.class_level}
+              </h1>
+              <p className="text-xs text-slate-400 truncate">
+                {activeSession.exam.candidate_name} · {activeSession.exam.curriculum_standard_label}
               </p>
             </div>
 
-            <div
-              className={`flex items-center gap-2 px-3.5 py-2 rounded-xl font-mono text-sm sm:text-base font-extrabold tabular-nums border ${
-                isLowTime
-                  ? 'bg-rose-950/90 text-rose-300 border-rose-500/60'
-                  : 'bg-slate-800 text-emerald-300 border-slate-700'
-              }`}
-            >
-              <Clock className="w-4 h-4" />
-              <span>{formatTimer(remainingSeconds)}</span>
-            </div>
+            <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 shrink-0">
+              {/* Font Size Switcher */}
+              <div
+                className="hidden md:flex items-center bg-slate-800 border border-slate-700 rounded-xl p-0.5"
+                title="Adjust reading size"
+              >
+                <Type className="w-3.5 h-3.5 text-slate-400 mx-1.5" />
+                {(
+                  [
+                    { id: 'normal', label: 'A' },
+                    { id: 'large', label: 'A+' },
+                    { id: 'xlarge', label: 'A++' },
+                  ] as const
+                ).map((sz) => (
+                  <button
+                    key={sz.id}
+                    type="button"
+                    onClick={() => setFontScale(sz.id)}
+                    className={`px-2 py-1 rounded-lg text-[11px] font-bold cursor-pointer transition ${
+                      fontScale === sz.id ? 'bg-slate-700 text-white' : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {sz.label}
+                  </button>
+                ))}
+              </div>
 
-            <button
-              type="button"
-              onClick={() => setShowSubmitConfirm(true)}
-              className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs sm:text-sm font-bold transition cursor-pointer whitespace-nowrap shrink-0"
-            >
-              Finish &amp; Grade
-            </button>
+              {/* On-Screen CBT Calculator Toggle */}
+              <button
+                type="button"
+                onClick={() => setCalculatorOpen((v) => !v)}
+                className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border transition cursor-pointer whitespace-nowrap shrink-0 ${
+                  calculatorOpen
+                    ? 'bg-emerald-600 text-white border-emerald-500'
+                    : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'
+                }`}
+                title="Toggle On-Screen Calculator (Shortcut: C)"
+              >
+                <Calculator className="w-4 h-4" />
+                <span className="hidden sm:inline">Calculator</span>
+              </button>
+
+              <div
+                className={`flex items-center gap-2 px-3.5 py-2 rounded-xl font-mono text-sm sm:text-base font-extrabold tabular-nums border ${
+                  isLowTime
+                    ? 'bg-rose-950/90 text-rose-300 border-rose-500/60'
+                    : 'bg-slate-800 text-emerald-300 border-slate-700'
+                }`}
+              >
+                <Clock className="w-4 h-4" />
+                <span>{formatTimer(remainingSeconds)}</span>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setShowSubmitConfirm(true)}
+                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs sm:text-sm font-bold transition cursor-pointer whitespace-nowrap shrink-0"
+              >
+                Submit Test
+              </button>
+            </div>
+          </div>
+
+          {/* Live Completion Progress Bar */}
+          <div className="flex items-center gap-3">
+            <div className="flex-1 h-1.5 bg-slate-800 rounded-full overflow-hidden">
+              <div
+                className="h-full bg-emerald-500 rounded-full transition-all duration-300"
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
+            <span className="text-[11px] font-semibold text-slate-300 tabular-nums shrink-0">
+              {answeredCount} of {questions.length} answered ({progressPct}%)
+            </span>
           </div>
         </div>
 
@@ -586,25 +705,36 @@ export const OpenPublicCBTHub: React.FC<OpenPublicCBTHubProps> = ({ onBackToScho
                     {currentQ.topic_tag ? <span> · {currentQ.topic_tag}</span> : null}
                     {currentQ.cognitive_level ? <span> · {currentQ.cognitive_level}</span> : null}
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => handleToggleFlag(currentQ.id)}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition cursor-pointer whitespace-nowrap shrink-0 ${
-                      answers[currentQ.id]?.flagged
-                        ? 'bg-amber-50 text-amber-800 border-amber-300'
-                        : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
-                    }`}
-                  >
-                    <Flag className="w-3.5 h-3.5" />
-                    <span>{answers[currentQ.id]?.flagged ? 'Flagged' : 'Flag for Review'}</span>
-                  </button>
+                  <div className="flex items-center gap-2">
+                    {answers[currentQ.id]?.selected && (
+                      <button
+                        type="button"
+                        onClick={() => handleClearAnswer(currentQ.id)}
+                        className="px-2.5 py-1.5 rounded-lg text-xs font-semibold text-slate-500 hover:text-slate-900 hover:bg-slate-100 cursor-pointer whitespace-nowrap"
+                      >
+                        Clear
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleToggleFlag(currentQ.id)}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition cursor-pointer whitespace-nowrap shrink-0 ${
+                        answers[currentQ.id]?.flagged
+                          ? 'bg-amber-50 text-amber-800 border-amber-300'
+                          : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      <Flag className="w-3.5 h-3.5" />
+                      <span>{answers[currentQ.id]?.flagged ? 'Flagged' : 'Flag for Review'}</span>
+                    </button>
+                  </div>
                 </div>
 
-                <div className="text-base sm:text-lg font-semibold text-slate-900 leading-relaxed whitespace-pre-wrap">
+                <div className={`${questionTextClass} font-semibold text-slate-900 leading-relaxed whitespace-pre-wrap`}>
                   {currentQ.question_text}
                 </div>
 
-                {/* Options A–D */}
+                {/* Options A–D with Strike-Through Elimination */}
                 <div className="space-y-3">
                   {(
                     [
@@ -615,30 +745,48 @@ export const OpenPublicCBTHub: React.FC<OpenPublicCBTHubProps> = ({ onBackToScho
                     ] as const
                   ).map((opt) => {
                     const isSelected = answers[currentQ.id]?.selected === opt.key;
+                    const isEliminated = (eliminatedOptions[currentQ.id] || []).includes(opt.key);
                     return (
-                      <button
-                        key={opt.key}
-                        type="button"
-                        onClick={() => handleSelectAnswer(currentQ.id, opt.key)}
-                        className={`w-full text-left p-4 rounded-xl border transition flex items-start gap-3.5 cursor-pointer ${
-                          isSelected
-                            ? 'bg-emerald-50/90 border-emerald-600 ring-1 ring-emerald-600'
-                            : 'bg-white border-slate-200 hover:border-slate-300 hover:bg-slate-50/80'
-                        }`}
-                      >
-                        <span
-                          className={`w-7 h-7 rounded-lg flex items-center justify-center text-xs font-bold shrink-0 mt-0.5 ${
+                      <div key={opt.key} className="flex items-stretch gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleSelectAnswer(currentQ.id, opt.key)}
+                          className={`flex-1 text-left p-4 rounded-xl border transition flex items-start gap-3.5 cursor-pointer ${
                             isSelected
-                              ? 'bg-emerald-600 text-white'
-                              : 'bg-slate-100 text-slate-700'
+                              ? 'bg-emerald-50/90 border-emerald-600 ring-1 ring-emerald-600'
+                              : isEliminated
+                                ? 'bg-slate-50 border-slate-200 opacity-55'
+                                : 'bg-white border-slate-200 hover:border-slate-300 hover:bg-slate-50/80'
                           }`}
                         >
-                          {opt.key}
-                        </span>
-                        <span className="text-sm sm:text-base text-slate-800 leading-relaxed">
-                          {opt.text}
-                        </span>
-                      </button>
+                          <span
+                            className={`w-7 h-7 rounded-lg flex items-center justify-center text-xs font-bold shrink-0 mt-0.5 ${
+                              isSelected ? 'bg-emerald-600 text-white' : 'bg-slate-100 text-slate-700'
+                            }`}
+                          >
+                            {opt.key}
+                          </span>
+                          <span
+                            className={`${optionTextClass} leading-relaxed ${
+                              isEliminated ? 'line-through text-slate-400' : 'text-slate-800'
+                            }`}
+                          >
+                            {opt.text}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleToggleEliminate(currentQ.id, opt.key)}
+                          title={isEliminated ? 'Restore option' : 'Eliminate wrong option'}
+                          className={`px-3 rounded-xl border transition cursor-pointer shrink-0 flex items-center justify-center ${
+                            isEliminated
+                              ? 'bg-slate-900 text-white border-slate-900'
+                              : 'bg-white text-slate-400 border-slate-200 hover:text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          <Strikethrough className="w-4 h-4" />
+                        </button>
+                      </div>
                     );
                   })}
                 </div>
@@ -656,7 +804,7 @@ export const OpenPublicCBTHub: React.FC<OpenPublicCBTHubProps> = ({ onBackToScho
                   </button>
 
                   <span className="hidden sm:inline text-xs text-slate-400">
-                    Shortcuts: A–D select · ← → navigate · F flag
+                    Shortcuts: A–D select · ← → navigate · F flag · C calculator
                   </span>
 
                   {currentIdx < questions.length - 1 ? (
@@ -683,42 +831,71 @@ export const OpenPublicCBTHub: React.FC<OpenPublicCBTHubProps> = ({ onBackToScho
             )}
           </div>
 
-          {/* Question Navigator Sidebar */}
+          {/* Question Navigator Sidebar with Quick Filter Tabs */}
           <aside className="lg:col-span-4 bg-white rounded-2xl border border-slate-200/90 shadow-xs p-5 space-y-4">
             <div>
               <h2 className="text-sm font-bold text-slate-900">Question Navigator</h2>
               <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-                {answeredCount} answered · {questions.length - answeredCount} remaining · {flaggedCount} flagged
+                {answeredCount} answered · {questions.length - answeredCount} left · {flaggedCount} flagged
               </p>
             </div>
 
-            <div className="grid grid-cols-5 sm:grid-cols-6 lg:grid-cols-5 gap-2">
-              {questions.map((q, idx) => {
-                const entry = answers[q.id];
-                const isCurrent = idx === currentIdx;
-                const isAnswered = Boolean(entry?.selected);
-                const isFlagged = Boolean(entry?.flagged);
-                return (
-                  <button
-                    key={q.id}
-                    type="button"
-                    onClick={() => setCurrentIdx(idx)}
-                    className={`h-10 rounded-lg text-xs font-bold tabular-nums border transition relative cursor-pointer ${
-                      isCurrent
-                        ? 'bg-slate-900 text-white border-slate-900'
-                        : isAnswered
-                          ? 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100'
-                          : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
-                    }`}
-                  >
-                    {idx + 1}
-                    {isFlagged && (
-                      <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-amber-500 border border-white" />
-                    )}
-                  </button>
-                );
-              })}
+            <div className="grid grid-cols-3 gap-1.5 text-[11px] font-bold">
+              {(
+                [
+                  { id: 'all', label: `All (${questions.length})` },
+                  { id: 'unanswered', label: `Left (${questions.length - answeredCount})` },
+                  { id: 'flagged', label: `Flag (${flaggedCount})` },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setNavFilter(tab.id)}
+                  className={`py-1.5 px-2 rounded-lg border transition cursor-pointer tabular-nums ${
+                    navFilter === tab.id
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
             </div>
+
+            {filteredNavItems.length === 0 ? (
+              <p className="text-xs text-slate-500 text-center py-4 bg-slate-50 rounded-xl border border-slate-200">
+                {navFilter === 'unanswered' ? 'Every question has been answered!' : 'No flagged questions.'}
+              </p>
+            ) : (
+              <div className="grid grid-cols-5 sm:grid-cols-6 lg:grid-cols-5 gap-2">
+                {filteredNavItems.map(({ q, idx }) => {
+                  const entry = answers[q.id];
+                  const isCurrent = idx === currentIdx;
+                  const isAnswered = Boolean(entry?.selected);
+                  const isFlagged = Boolean(entry?.flagged);
+                  return (
+                    <button
+                      key={q.id}
+                      type="button"
+                      onClick={() => setCurrentIdx(idx)}
+                      className={`h-10 rounded-lg text-xs font-bold tabular-nums border transition relative cursor-pointer ${
+                        isCurrent
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : isAnswered
+                            ? 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100'
+                            : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      {idx + 1}
+                      {isFlagged && (
+                        <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-amber-500 border border-white" />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
 
             <div className="pt-3 border-t border-slate-100 flex flex-wrap gap-3 text-[11px] text-slate-500">
               <span className="inline-flex items-center gap-1.5">
@@ -734,15 +911,18 @@ export const OpenPublicCBTHub: React.FC<OpenPublicCBTHubProps> = ({ onBackToScho
           </aside>
         </div>
 
-        {/* Submit Confirmation Modal */}
+        {/* Floating On-Screen CBT Calculator */}
+        <CbtCalculatorWidget open={calculatorOpen} onClose={() => setCalculatorOpen(false)} />
+
+        {/* Smart Submit Confirmation Modal with Unanswered Jump Links */}
         {showSubmitConfirm && (
           <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
             <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4">
               <div className="flex items-start justify-between gap-3">
                 <div>
-                  <h3 className="text-lg font-bold text-slate-900">Submit Your Exam?</h3>
+                  <h3 className="text-lg font-bold text-slate-900">Ready to Submit Your Exam?</h3>
                   <p className="text-xs text-slate-500 mt-1">
-                    Your answers will be graded immediately with topic mastery, rewards, and explanations.
+                    Once submitted, your answers will be graded immediately so you can check your result and score.
                   </p>
                 </div>
                 <button
@@ -771,10 +951,30 @@ export const OpenPublicCBTHub: React.FC<OpenPublicCBTHubProps> = ({ onBackToScho
                 </div>
               </div>
 
-              {questions.length - answeredCount > 0 && (
-                <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
-                  You still have {questions.length - answeredCount} unanswered question(s). You can return to complete them or submit now.
-                </p>
+              {unansweredIndices.length > 0 && (
+                <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 space-y-2">
+                  <p className="text-xs font-semibold text-amber-900">
+                    You have {unansweredIndices.length} unanswered question(s). Click any number to jump back:
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {unansweredIndices.slice(0, 14).map((qIdx) => (
+                      <button
+                        key={qIdx}
+                        type="button"
+                        onClick={() => {
+                          setCurrentIdx(qIdx);
+                          setShowSubmitConfirm(false);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-white border border-amber-300 text-amber-900 text-xs font-bold tabular-nums hover:bg-amber-100 cursor-pointer"
+                      >
+                        Q{qIdx + 1}
+                      </button>
+                    ))}
+                    {unansweredIndices.length > 14 && (
+                      <span className="text-xs text-amber-800 self-center">+{unansweredIndices.length - 14} more</span>
+                    )}
+                  </div>
+                </div>
               )}
 
               <div className="flex items-center justify-end gap-2 pt-2">
@@ -804,12 +1004,77 @@ export const OpenPublicCBTHub: React.FC<OpenPublicCBTHubProps> = ({ onBackToScho
   }
 
   // ============================================================================
-  // VIEW 3: GRADED RESULT, MERIT REWARD, TOPIC MASTERY & CERTIFICATE
+  // VIEW 3: POST-SUBMISSION CONFIRMATION -> CHECK MY RESULT & SCORE -> FULL SLIP
   // ============================================================================
   if (mode === 'result' && resultPayload) {
     const r = resultPayload.result;
     const minsSpent = Math.floor((r.time_spent_seconds || 0) / 60);
     const secsSpent = (r.time_spent_seconds || 0) % 60;
+
+    if (!resultRevealed) {
+      return (
+        <div className="max-w-xl mx-auto py-8 sm:py-12">
+          <div className="bg-white rounded-3xl border border-slate-200 shadow-lg p-7 sm:p-10 text-center space-y-6">
+            <div className="w-16 h-16 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center justify-center mx-auto">
+              <CheckCircle2 className="w-9 h-9 text-emerald-600" />
+            </div>
+            <div className="space-y-1.5">
+              <p className="text-xs font-bold uppercase tracking-wider text-emerald-700">
+                Exam Submitted &amp; Graded
+              </p>
+              <h1 className="text-2xl font-extrabold text-slate-900 tracking-tight">
+                Well Done, {r.candidate_name}!
+              </h1>
+              <p className="text-sm text-slate-600">
+                Your answers for <strong className="text-slate-900">{r.subject_name}</strong> ({r.class_level}) have been recorded and marked.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 bg-slate-50 rounded-2xl p-4 border border-slate-200/80 text-xs tabular-nums">
+              <div>
+                <p className="text-slate-500">Questions Graded</p>
+                <p className="text-base font-black text-slate-900 mt-0.5">{r.total_questions}</p>
+              </div>
+              <div>
+                <p className="text-slate-500">Time Completed</p>
+                <p className="text-base font-black text-slate-900 mt-0.5">
+                  {minsSpent}m {String(secsSpent).padStart(2, '0')}s
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => setResultRevealed(true)}
+                className="w-full py-3.5 px-6 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-bold inline-flex items-center justify-center gap-2 transition cursor-pointer shadow-sm"
+              >
+                <Eye className="w-4 h-4" />
+                <span>Check My Result &amp; Score</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('hub');
+                  setActiveSession(null);
+                }}
+                className="w-full py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold cursor-pointer"
+              >
+                Return to Open CBT Hub
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    const wrongCount = resultPayload.review.filter((i) => !i.is_correct).length;
+    const correctReviewCount = resultPayload.review.filter((i) => i.is_correct).length;
+    const filteredReview = resultPayload.review.filter((item) => {
+      if (reviewFilter === 'wrong') return !item.is_correct;
+      if (reviewFilter === 'correct') return item.is_correct;
+      return true;
+    });
 
     return (
       <div className="space-y-6 pb-12">
@@ -982,27 +1247,58 @@ export const OpenPublicCBTHub: React.FC<OpenPublicCBTHubProps> = ({ onBackToScho
           </div>
         )}
 
-        {/* Question-by-Question Answer Explanations */}
+        {/* Question-by-Question Answer Explanations with Filter Tabs */}
         <div className="bg-white rounded-2xl border border-slate-200/90 p-5 sm:p-6 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-base font-bold text-slate-900">Detailed Answer Review &amp; Explanations</h2>
               <p className="text-xs text-slate-500">
                 Every question includes clear reasoning so the learner builds true mastery.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => setShowAllExplanations((v) => !v)}
-              className="text-xs font-semibold text-emerald-700 hover:text-emerald-800 cursor-pointer"
-            >
-              {showAllExplanations ? 'Collapse Review' : 'Show All Explanations'}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {showAllExplanations && (
+                <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl text-xs font-bold tabular-nums">
+                  {(
+                    [
+                      { id: 'all', label: `All (${resultPayload.review.length})` },
+                      { id: 'wrong', label: `Missed (${wrongCount})` },
+                      { id: 'correct', label: `Correct (${correctReviewCount})` },
+                    ] as const
+                  ).map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => setReviewFilter(f.id)}
+                      className={`px-2.5 py-1 rounded-lg cursor-pointer transition ${
+                        reviewFilter === f.id ? 'bg-slate-900 text-white' : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowAllExplanations((v) => !v)}
+                className="text-xs font-semibold text-emerald-700 hover:text-emerald-800 cursor-pointer whitespace-nowrap"
+              >
+                {showAllExplanations ? 'Collapse' : 'Show Explanations'}
+              </button>
+            </div>
           </div>
 
           {showAllExplanations && (
+            filteredReview.length === 0 ? (
+              <p className="text-xs text-slate-500 text-center py-6 bg-slate-50 rounded-xl border border-slate-200">
+                {reviewFilter === 'wrong'
+                  ? 'Perfect score! You did not miss any question.'
+                  : 'No questions match this filter.'}
+              </p>
+            ) : (
             <div className="divide-y divide-slate-100">
-              {resultPayload.review.map((item) => (
+              {filteredReview.map((item) => (
                 <div key={item.question_id} className="py-4 space-y-2.5">
                   <div className="flex items-start justify-between gap-3">
                     <p className="text-sm font-semibold text-slate-900 leading-relaxed">
@@ -1057,6 +1353,7 @@ export const OpenPublicCBTHub: React.FC<OpenPublicCBTHubProps> = ({ onBackToScho
                 </div>
               ))}
             </div>
+            )
           )}
         </div>
 
